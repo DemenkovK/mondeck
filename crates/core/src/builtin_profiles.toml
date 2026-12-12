@@ -74,12 +74,14 @@ options = [
 # whole 3840x1600 and fits that picture into its part itself, with unused
 # space above and below.
 #
-# Over HDMI the monitor announces the change, and Windows follows. Over USB-C
-# it does not, and no way was found to make the graphics driver look again
-# short of pulling the cable. Each option therefore names the size of the
-# picture, and the program sets it where Windows offers it. Over USB-C,
-# 1920x1600 is not offered until it is added to Windows as a custom
-# resolution with the monitor's own timing; the README has the numbers.
+# With NVIDIA graphics Windows follows the change by itself, over HDMI and
+# over USB-C. With Intel graphics it does not: the driver keeps the
+# description it read when the cable was plugged in, and no way was found to
+# make it look again short of pulling the cable. Each option therefore names
+# the size of the picture, and the program sets it where Windows offers it.
+# With Intel graphics, 1920x1600 is not offered until it is added to Windows
+# as a custom resolution with the monitor's own timing; the README has the
+# numbers.
 [[monitor.control]]
 id = "pbp"
 name = "PBP"

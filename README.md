@@ -34,10 +34,10 @@ network: each computer talks to the monitor through its own cable.
 | USB port of the KVM | LG 38WR85QC, built in. Other LG monitors with the feature most likely take the same command, with a profile of your own. |
 | Picture by picture | LG 38WR85QC, built in. |
 
-Everything was tried on one LG 38WR85QC, connected to Intel graphics over
-USB-C. Inputs were switched between USB-C and HDMI 1. The path through NVIDIA
-graphics is written from NVIDIA's documentation and has not met a monitor yet.
-Reports about other monitors and graphics cards are welcome.
+Everything was tried on one LG 38WR85QC with two computers: a laptop that has
+both Intel and NVIDIA graphics, each behind a USB-C port of its own, and a
+desktop with NVIDIA graphics on HDMI. Inputs were switched between USB-C and
+HDMI 1. Reports about other monitors and graphics cards are welcome.
 
 ## Install
 
@@ -276,21 +276,29 @@ Found on an LG 38WR85QC. Other LG monitors are reported to behave alike.
   the whole `3840x1600` and fits that picture into its part itself, with
   unused space above and below; there is nothing a computer can do about
   that.
-- Over HDMI the monitor announces the change, and Windows switches by itself.
-  Over USB-C it does not, and nothing short of pulling the cable made Intel's
-  driver look again: asking Windows to enumerate the modes, polling the
-  outputs, turning the display or the monitor off and on, flipping the USB
-  port and restarting the graphics driver were all tried. A smaller
-  resolution chosen in Windows does not help either: the graphics card
-  scales it into the old signal.
-- mondeck therefore sets the resolution itself: each option of the built-in
-  control names the size of the picture, and it is applied where Windows
-  offers it. For two halves over USB-C, Windows has to learn the monitor's
-  timing first, once, as a custom resolution: `1920x1600` at 59.95 Hz, pixel
-  clock 205.25 MHz, horizontal front porch 48, sync 32, blanking 160,
-  vertical front porch 3, sync 10, blanking 46, sync polarity positive
-  horizontal and negative vertical. Until then the picture keeps its shape
-  in its half, with unused space above and below.
+- Whether Windows follows the change depends on the graphics driver, not on
+  the cable. With NVIDIA graphics it does at once, over HDMI and over USB-C
+  alike: the resolution changes when the mode does, and changes back.
+- With Intel graphics it does not. This was seen with Iris Xe, driver
+  31.0.101.4502, on the USB-C port of the same laptop whose other USB-C port,
+  wired to its NVIDIA card, behaves well with the same cable. The monitor's
+  new description is there to be read over I2C, but the driver keeps the one
+  it read when the cable was plugged in, and nothing short of pulling the
+  cable made it look again: asking Windows to enumerate the modes, polling
+  the outputs, turning the display or the monitor off and on, flipping the
+  USB port, restarting the graphics driver, and the EDID management of
+  Intel's own library, which this driver refuses. A smaller resolution chosen
+  in Windows does not help either: the graphics card scales it into the old
+  signal, and the picture ends up with bars on every side.
+- mondeck sets the resolution itself where that helps: each option of the
+  built-in control names the size of the picture, and it is applied when
+  Windows offers it. With Intel graphics, Windows has to learn the monitor's
+  timing for two halves first, once, as a custom resolution: `1920x1600` at
+  59.95 Hz, pixel clock 205.25 MHz, horizontal front porch 48, sync 32,
+  blanking 160, vertical front porch 3, sync 10, blanking 46, sync polarity
+  positive horizontal and negative vertical. Until then the picture keeps its
+  shape in its half, with unused space above and below. If the computer has
+  an output on an NVIDIA card as well, using that one is the simpler cure.
 - The command and its values come from the same ddcutil wiki page.
 
 The profile for this model is built in; there is nothing to configure.
