@@ -194,6 +194,7 @@ mod tests {
             label: label.to_owned(),
             code: 0x60,
             value: 0,
+            source: None,
         }
     }
 
@@ -218,6 +219,7 @@ mod tests {
                     label: "USB".to_owned(),
                     options: vec![choice("c", "USB-C"), choice("b", "USB-B")],
                 }],
+                own_input: None,
             },
             online: true,
             brightness: Some(Level {

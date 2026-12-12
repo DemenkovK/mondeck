@@ -1,8 +1,9 @@
 //! DDC/CI through the Windows Monitor Configuration API (dxva2.dll).
 
 use std::ptr::{null, null_mut};
+use std::time::Duration;
 
-use mondeck_core::ddc::{Ddc, DdcError};
+use mondeck_core::ddc::{DISPLAY_ADDRESS, Ddc, DdcError, set_vcp_message};
 use mondeck_core::edid::{DevicePath, Edid};
 use mondeck_core::engine::Backend;
 use mondeck_core::monitor::MonitorInfo;
@@ -24,6 +25,7 @@ use windows_sys::core::BOOL;
 use winreg::RegKey;
 use winreg::enums::HKEY_LOCAL_MACHINE;
 
+use crate::i2c::Bus;
 use crate::util::{from_wide, last_error};
 
 /// Longest capabilities string accepted from a monitor.
@@ -31,10 +33,35 @@ const MAX_CAPABILITIES_LEN: u32 = 64 * 1024;
 /// Upper bound on the monitors attached to one display output.
 const MAX_TARGETS: u32 = 16;
 
-/// A physical monitor handle. The handle is destroyed when this is dropped.
+/// How long a monitor needs after a write before it takes the next message.
+const AFTER_WRITE: Duration = Duration::from_millis(50);
+
+/// A physical monitor. Its handle is destroyed when this is dropped.
 #[derive(Debug)]
 pub struct WinDdc {
     handle: HANDLE,
+    /// Name of the display output, e.g. `\\.\DISPLAY1`.
+    output: String,
+    /// The monitor's EDID as Windows recorded it.
+    edid: Option<Vec<u8>>,
+    /// Raw access to the monitor's I2C bus, looked for when first needed.
+    bus: Option<Bus>,
+}
+
+impl WinDdc {
+    fn bus(&mut self) -> Result<&Bus, DdcError> {
+        let bus = match self.bus.take() {
+            Some(bus) => bus,
+            None => Bus::find(&self.output, self.edid.as_deref())?,
+        };
+        Ok(self.bus.insert(bus))
+    }
+
+    /// Says how the monitor's I2C bus is reached for commands that the
+    /// Windows DDC interface cannot send, or why it is not.
+    pub fn raw_bus(&mut self) -> Result<String, DdcError> {
+        self.bus().map(Bus::describe)
+    }
 }
 
 impl Drop for WinDdc {
@@ -108,6 +135,13 @@ impl Ddc for WinDdc {
         }
         Ok(())
     }
+
+    fn set_vcp_from(&mut self, source: u8, code: u8, value: u16) -> Result<(), DdcError> {
+        let message = set_vcp_message(source, code, value);
+        self.bus()?.write(DISPLAY_ADDRESS, &message)?;
+        std::thread::sleep(AFTER_WRITE);
+        Ok(())
+    }
 }
 
 /// The monitors of the Windows desktop.
@@ -131,9 +165,11 @@ pub fn enumerate() -> Vec<(MonitorInfo, WinDdc)> {
             continue;
         };
         let targets = output.active_targets();
-        for (index, (device, description)) in physical_monitors(hmonitor).into_iter().enumerate() {
+        let output_name = from_wide(&output.device);
+        let physical = physical_monitors(hmonitor, &output_name);
+        for (index, (mut device, description)) in physical.into_iter().enumerate() {
             let mut info = MonitorInfo {
-                key: format!("{}#{index}", from_wide(&output.device).to_ascii_lowercase()),
+                key: format!("{}#{index}", output_name.to_ascii_lowercase()),
                 description,
                 primary: output.primary,
                 ..MonitorInfo::default()
@@ -143,7 +179,8 @@ pub fn enumerate() -> Vec<(MonitorInfo, WinDdc)> {
             if let Some(path) = targets.get(index) {
                 info.key = path.to_ascii_lowercase();
                 if let Some(path) = DevicePath::parse(path) {
-                    if let Some(edid) = read_edid(&path) {
+                    device.edid = read_edid(&path);
+                    if let Some(Ok(edid)) = device.edid.as_deref().map(Edid::parse) {
                         info.name = edid.name;
                         info.serial = edid.serial_text;
                     }
@@ -236,7 +273,7 @@ impl Output {
     }
 }
 
-fn physical_monitors(hmonitor: HMONITOR) -> Vec<(WinDdc, String)> {
+fn physical_monitors(hmonitor: HMONITOR, output: &str) -> Vec<(WinDdc, String)> {
     let mut count = 0u32;
     // SAFETY: `count` is a valid out pointer.
     if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmonitor, &mut count) } == 0 || count == 0 {
@@ -254,20 +291,26 @@ fn physical_monitors(hmonitor: HMONITOR) -> Vec<(WinDdc, String)> {
             // borrowing them.
             let handle = monitor.hPhysicalMonitor;
             let description = monitor.szPhysicalMonitorDescription;
-            (WinDdc { handle }, from_wide(&description))
+            let device = WinDdc {
+                handle,
+                output: output.to_owned(),
+                edid: None,
+                bus: None,
+            };
+            (device, from_wide(&description))
         })
         .collect()
 }
 
 /// Windows keeps the EDID of every monitor it has seen in the registry.
-fn read_edid(path: &DevicePath) -> Option<Edid> {
+fn read_edid(path: &DevicePath) -> Option<Vec<u8>> {
     let key = format!(
         r"SYSTEM\CurrentControlSet\Enum\DISPLAY\{}\{}\Device Parameters",
         path.hardware_id, path.instance
     );
     let key = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(key).ok()?;
     let value = key.get_raw_value("EDID").ok()?;
-    Edid::parse(&value.bytes).ok()
+    Some(value.bytes.to_vec())
 }
 
 #[cfg(test)]

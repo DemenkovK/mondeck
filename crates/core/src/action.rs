@@ -67,6 +67,9 @@ pub struct WriteRequest {
     pub key: String,
     pub code: u8,
     pub value: u16,
+    /// DDC source address to send from, when the monitor wants another one
+    /// than the standard; see [`crate::ddc::Ddc::set_vcp_from`].
+    pub source: Option<u8>,
 }
 
 impl FromStr for Action {
@@ -157,11 +160,12 @@ pub fn apply(monitors: &mut [MonitorState], target: Target, action: &Action) -> 
 }
 
 fn apply_to(monitor: &mut MonitorState, action: &Action, writes: &mut Vec<WriteRequest>) {
-    let mut write = |code: u8, value: u16| {
+    let mut write = |code: u8, value: u16, source: Option<u8>| {
         writes.push(WriteRequest {
             key: monitor.key.clone(),
             code,
             value,
+            source,
         });
     };
 
@@ -195,7 +199,7 @@ fn apply_to(monitor: &mut MonitorState, action: &Action, writes: &mut Vec<WriteR
                 return;
             }
             *slot = Some(Level { value, max });
-            write(code, value);
+            write(code, value, None);
 
             // Turning the volume up while muted is a request to hear something.
             let louder = current.is_none_or(|current| value > current);
@@ -205,7 +209,7 @@ fn apply_to(monitor: &mut MonitorState, action: &Action, writes: &mut Vec<WriteR
                 && monitor.muted == Some(true)
             {
                 monitor.muted = Some(false);
-                write(vcp::MUTE, vcp::MUTE_OFF);
+                write(vcp::MUTE, vcp::MUTE_OFF, None);
             }
         }
         Action::Mute(switch) => {
@@ -221,7 +225,11 @@ fn apply_to(monitor: &mut MonitorState, action: &Action, writes: &mut Vec<WriteR
                 return;
             }
             monitor.muted = Some(muted);
-            write(vcp::MUTE, if muted { vcp::MUTE_ON } else { vcp::MUTE_OFF });
+            write(
+                vcp::MUTE,
+                if muted { vcp::MUTE_ON } else { vcp::MUTE_OFF },
+                None,
+            );
         }
         Action::Input(id) => {
             let Some(index) = monitor
@@ -235,7 +243,7 @@ fn apply_to(monitor: &mut MonitorState, action: &Action, writes: &mut Vec<WriteR
             // Written even when the state says this input is already active:
             // monitors are known to misreport their current input.
             let input = &monitor.layout.inputs[index];
-            write(input.code, input.value);
+            write(input.code, input.value, input.source);
             monitor.input = Some(index);
         }
         Action::Control { control, option } => {
@@ -256,7 +264,7 @@ fn apply_to(monitor: &mut MonitorState, action: &Action, writes: &mut Vec<WriteR
                 return;
             };
             let choice = &definition.options[option_index];
-            write(choice.code, choice.value);
+            write(choice.code, choice.value, choice.source);
             if monitor.controls.len() <= control_index {
                 monitor.controls.resize(control_index + 1, None);
             }
@@ -281,6 +289,7 @@ mod tests {
             label: id.to_uppercase(),
             code,
             value,
+            source: None,
         }
     }
 
@@ -298,6 +307,7 @@ mod tests {
                     label: "USB".to_owned(),
                     options: vec![choice("laptop", 0xE7, 1), choice("pc", 0xE7, 2)],
                 }],
+                own_input: None,
             },
             online: true,
             brightness: Some(Level {
@@ -319,6 +329,7 @@ mod tests {
             key: key.to_owned(),
             code,
             value,
+            source: None,
         }
     }
 
@@ -522,6 +533,23 @@ mod tests {
             [write("a", 0x60, 0x11)]
         );
         assert_eq!(monitors[0].input, Some(1));
+    }
+
+    #[test]
+    fn input_with_its_own_source_address_keeps_it() {
+        let mut monitors = [monitor("a")];
+        monitors[0].layout.inputs[1].code = 0xF4;
+        monitors[0].layout.inputs[1].value = 0x90;
+        monitors[0].layout.inputs[1].source = Some(0x50);
+        assert_eq!(
+            apply(&mut monitors, Target::All, &parse("input:hdmi1")),
+            [WriteRequest {
+                key: "a".to_owned(),
+                code: 0xF4,
+                value: 0x90,
+                source: Some(0x50),
+            }]
+        );
     }
 
     #[test]

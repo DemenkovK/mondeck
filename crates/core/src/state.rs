@@ -140,8 +140,9 @@ pub fn read_state<D: Ddc + ?Sized>(
         })
         .flatten()
         .or_else(|| previous.and_then(|state| state.muted));
-    let input = reader
-        .selected(&layout.inputs)
+    let input = layout
+        .own_input
+        .or_else(|| reader.selected(&layout.inputs))
         .or_else(|| previous.and_then(|state| state.input));
     let controls = layout
         .controls
@@ -189,13 +190,15 @@ impl<D: Ddc + ?Sized> Reader<'_, D> {
     }
 
     /// Index of the choice whose value the monitor currently reports.
+    /// Choices sent from another source address cannot be read back.
     fn selected(&mut self, choices: &[Choice]) -> Option<usize> {
         choices.iter().position(|choice| {
-            self.get(choice.code).is_some_and(|reply| {
-                // Monitors put noise in the high byte of single-byte values.
-                reply.current == choice.value
-                    || (choice.value <= 0xFF && reply.low_byte() == choice.value)
-            })
+            choice.source.is_none()
+                && self.get(choice.code).is_some_and(|reply| {
+                    // Monitors put noise in the high byte of single-byte values.
+                    reply.current == choice.value
+                        || (choice.value <= 0xFF && reply.low_byte() == choice.value)
+                })
         })
     }
 }
@@ -434,6 +437,7 @@ mod tests {
             label: id.to_owned(),
             code,
             value,
+            source: None,
         };
         let layout = MonitorLayout {
             name: "test".to_owned(),
@@ -466,5 +470,28 @@ mod tests {
         let mut device = MockDdc::new(MockMonitor::default());
         let state = read_state(&mut device, "m", &MonitorLayout::default(), None, POLICY);
         assert!(state.online);
+    }
+
+    #[test]
+    fn own_input_is_reported_without_asking_the_monitor() {
+        let mut device = lg_device();
+        let mut layout = lg_layout();
+        layout.own_input = Some(3);
+        let state = read_state(&mut device, "lg", &layout, None, POLICY);
+        // The monitor says 0x0F, the third input; the profile knows better.
+        assert_eq!(state.input, Some(3));
+        assert!(!device.monitor().reads.contains(&0x60));
+    }
+
+    #[test]
+    fn choices_sent_from_another_address_are_not_read_back() {
+        let mut device = lg_device();
+        let mut layout = lg_layout();
+        for input in &mut layout.inputs {
+            input.source = Some(0x50);
+        }
+        let state = read_state(&mut device, "lg", &layout, None, POLICY);
+        assert_eq!(state.input, None);
+        assert!(!device.monitor().reads.contains(&0x60));
     }
 }

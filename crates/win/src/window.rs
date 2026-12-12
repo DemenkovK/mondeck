@@ -7,9 +7,9 @@ use windows_sys::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, L
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, FindWindowW, GWLP_USERDATA, GetWindowLongPtrW, PostMessageW,
-    RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, WM_CLOSE, WM_DISPLAYCHANGE, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, FindWindowW, GWLP_USERDATA,
+    GetWindowLongPtrW, MSGFLT_ALLOW, PostMessageW, RegisterClassW, SetForegroundWindow,
+    SetWindowLongPtrW, WM_CLOSE, WM_DISPLAYCHANGE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::util::{last_error, wide};
@@ -80,6 +80,11 @@ pub fn create_owner(class_name: &str, handler: impl Fn(OwnerEvent) + 'static) ->
     let handler: *mut OwnerHandler = Box::into_raw(Box::new(Box::new(handler)));
     // SAFETY: the window is valid and the pointer is never freed.
     unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, handler as isize) };
+    // An elevated process does not receive messages from ordinary ones. The
+    // request to close is let through, so that `request_close` works whoever
+    // sends it; it can do no more than end the application.
+    // SAFETY: the window is valid; the optional result structure is omitted.
+    unsafe { ChangeWindowMessageFilterEx(window, WM_CLOSE, MSGFLT_ALLOW, null_mut()) };
     Ok(window as isize)
 }
 

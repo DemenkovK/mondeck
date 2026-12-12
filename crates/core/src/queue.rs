@@ -12,7 +12,7 @@ use crate::action::WriteRequest;
 #[derive(Debug, Default)]
 pub struct WriteQueue {
     order: VecDeque<(String, u8)>,
-    values: HashMap<(String, u8), u16>,
+    values: HashMap<(String, u8), (u16, Option<u8>)>,
 }
 
 impl WriteQueue {
@@ -24,7 +24,8 @@ impl WriteQueue {
     /// code keeps its place in the queue and takes the new value.
     pub fn push(&mut self, request: WriteRequest) {
         let slot = (request.key, request.code);
-        if self.values.insert(slot.clone(), request.value).is_none() {
+        let value = (request.value, request.source);
+        if self.values.insert(slot.clone(), value).is_none() {
             self.order.push_back(slot);
         }
     }
@@ -32,11 +33,12 @@ impl WriteQueue {
     /// Takes the oldest pending write.
     pub fn pop(&mut self) -> Option<WriteRequest> {
         let slot = self.order.pop_front()?;
-        let value = self.values.remove(&slot)?;
+        let (value, source) = self.values.remove(&slot)?;
         Some(WriteRequest {
             key: slot.0,
             code: slot.1,
             value,
+            source,
         })
     }
 
@@ -58,6 +60,7 @@ mod tests {
             key: key.to_owned(),
             code,
             value,
+            source: None,
         }
     }
 

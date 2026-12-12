@@ -8,6 +8,7 @@ use std::sync::mpsc::Receiver;
 
 use crate::action::WriteRequest;
 use crate::config::Config;
+use crate::ddc::DdcError;
 use crate::engine::{Backend, Engine};
 use crate::queue::WriteQueue;
 use crate::state::MonitorState;
@@ -45,7 +46,7 @@ pub enum Event {
     },
     WriteFailed {
         request: WriteRequest,
-        message: String,
+        error: DdcError,
     },
 }
 
@@ -96,10 +97,7 @@ pub fn run<B: Backend>(
 
         if let Some(request) = writes.pop() {
             if let Err(error) = engine.write(&request) {
-                notify(Event::WriteFailed {
-                    request,
-                    message: error.to_string(),
-                });
+                notify(Event::WriteFailed { request, error });
             }
             // Look for newer commands before the next write.
             continue;
@@ -152,7 +150,7 @@ mod tests {
 
     fn engine(monitor: MockMonitor) -> (Engine<MockBackend>, MockDdc) {
         let mut backend = MockBackend::default();
-        let handle = backend.add("lg", "GSM77D4", monitor);
+        let handle = backend.add("lg", "TST1234", monitor);
         let policy = RetryPolicy::immediate(3);
         let engine = Engine::new(backend, Config::default())
             .with_retry_policy(policy)
@@ -178,6 +176,7 @@ mod tests {
             key: "lg".to_owned(),
             code,
             value,
+            source: None,
         })
     }
 
@@ -278,9 +277,9 @@ mod tests {
         let events = run_all(engine, vec![write(0x10, 50)]);
         assert_eq!(events.len(), 1);
         match &events[0] {
-            Event::WriteFailed { request, message } => {
+            Event::WriteFailed { request, error } => {
                 assert_eq!((request.code, request.value), (0x10, 50));
-                assert!(!message.is_empty());
+                assert!(!error.message.is_empty());
             }
             other => panic!("expected a failed write, got {other:?}"),
         }
@@ -300,7 +299,7 @@ mod tests {
     #[test]
     fn new_configuration_shows_in_the_next_states() {
         let (engine, _) = engine(lg());
-        let config = Config::parse("[[monitor]]\nmatch = [\"GSM77D4\"]\nname = \"Desk\"\n")
+        let config = Config::parse("[[monitor]]\nmatch = [\"TST1234\"]\nname = \"Desk\"\n")
             .expect("valid configuration");
         let events = run_all(engine, vec![refresh(1), Command::Configure(config)]);
         assert_eq!(states(&events[0])[0].layout.name, "Desk");

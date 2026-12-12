@@ -189,6 +189,9 @@ impl<B: Backend> Engine<B> {
         let Err(error) = self.write_once(request) else {
             return Ok(());
         };
+        if error.is_final() {
+            return Err(error);
+        }
         log::info!(
             "write of 0x{:02X} failed ({error}); looking for the monitor again",
             request.code
@@ -204,8 +207,11 @@ impl<B: Backend> Engine<B> {
             .iter_mut()
             .find(|session| session.info.key == request.key)
             .ok_or_else(|| DdcError::new("monitor is not connected"))?;
-        retry(policy, || {
-            session.device.set_vcp(request.code, request.value)
+        retry(policy, || match request.source {
+            Some(source) => session
+                .device
+                .set_vcp_from(source, request.code, request.value),
+            None => session.device.set_vcp(request.code, request.value),
         })
     }
 
@@ -229,6 +235,7 @@ impl<B: Backend> Engine<B> {
 mod tests {
     use super::*;
     use crate::action::{self, Target};
+    use crate::ddc::DdcErrorKind;
     use crate::fixtures::LG_CAPABILITIES;
     use crate::mock::{MockBackend, MockDdc, MockMonitor};
     use crate::state::Level;
@@ -264,6 +271,7 @@ mod tests {
             key: key.to_owned(),
             code,
             value,
+            source: None,
         }
     }
 
@@ -271,7 +279,7 @@ mod tests {
     fn monitors_without_ddc_are_listed_separately() {
         let (mut engine, _) = engine_with(vec![
             ("panel", "TMX1603", MockMonitor::default()),
-            ("lg", "GSM77D4", lg()),
+            ("lg", "TST1234", lg()),
         ]);
         assert_eq!(engine.sessions().len(), 1);
         assert_eq!(engine.sessions()[0].info.key, "lg");
@@ -295,7 +303,7 @@ mod tests {
     fn capabilities_are_requested_once_per_monitor() {
         let (mut engine, handles) = engine_with(vec![
             ("panel", "TMX1603", MockMonitor::default()),
-            ("lg", "GSM77D4", lg()),
+            ("lg", "TST1234", lg()),
         ]);
         engine.rescan();
         engine.rescan();
@@ -307,7 +315,7 @@ mod tests {
 
     #[test]
     fn silent_monitor_is_probed_again_on_request() {
-        let (mut engine, handles) = engine_with(vec![("lg", "GSM77D4", lg())]);
+        let (mut engine, handles) = engine_with(vec![("lg", "TST1234", lg())]);
         assert_eq!(engine.sessions().len(), 1);
 
         let late = MockMonitor { dead: true, ..lg() };
@@ -334,7 +342,7 @@ mod tests {
         // The capabilities request collides with something three times.
         let (mut engine, handles) = engine_with(vec![(
             "lg",
-            "GSM77D4",
+            "TST1234",
             MockMonitor {
                 capability_failures: 3,
                 ..lg()
@@ -368,7 +376,7 @@ mod tests {
 
     #[test]
     fn disconnected_monitor_disappears() {
-        let (mut engine, _) = engine_with(vec![("a", "GSM77D4", lg()), ("b", "GSM77D4", lg())]);
+        let (mut engine, _) = engine_with(vec![("a", "TST1234", lg()), ("b", "TST1234", lg())]);
         assert_eq!(engine.refresh().len(), 2);
         engine.backend_mut().monitors.remove(0);
         engine.rescan();
@@ -389,7 +397,7 @@ mod tests {
                     ..lg()
                 },
             ),
-            ("lg", "GSM77D4", lg()),
+            ("lg", "TST1234", lg()),
         ]);
         assert!(engine.has_silent() && engine.has_guessed() && engine.has_incomplete());
 
@@ -405,7 +413,7 @@ mod tests {
 
     #[test]
     fn capabilities_survive_a_disconnect() {
-        let (mut engine, handles) = engine_with(vec![("lg", "GSM77D4", lg())]);
+        let (mut engine, handles) = engine_with(vec![("lg", "TST1234", lg())]);
         let monitor = engine.backend_mut().monitors.remove(0);
         engine.rescan();
         assert!(engine.sessions().is_empty());
@@ -418,7 +426,7 @@ mod tests {
 
     #[test]
     fn actions_reach_the_hardware() {
-        let (mut engine, handles) = engine_with(vec![("lg", "GSM77D4", lg())]);
+        let (mut engine, handles) = engine_with(vec![("lg", "TST1234", lg())]);
         let mut states = engine.refresh();
 
         let brightness = "brightness:+15".parse().expect("valid action");
@@ -436,7 +444,7 @@ mod tests {
 
     #[test]
     fn transient_write_failure_is_retried() {
-        let (mut engine, handles) = engine_with(vec![("lg", "GSM77D4", lg())]);
+        let (mut engine, handles) = engine_with(vec![("lg", "TST1234", lg())]);
         handles[0].monitor().failures.insert(0x10, 2);
         engine
             .write(&write("lg", 0x10, 70))
@@ -447,7 +455,7 @@ mod tests {
 
     #[test]
     fn stale_device_is_replaced_by_a_rescan() {
-        let (mut engine, handles) = engine_with(vec![("lg", "GSM77D4", lg())]);
+        let (mut engine, handles) = engine_with(vec![("lg", "TST1234", lg())]);
         // The handle the engine holds dies; the monitor reappears as a new device.
         handles[0].monitor().dead = true;
         let replacement = MockDdc::new(lg());
@@ -468,7 +476,7 @@ mod tests {
 
     #[test]
     fn write_to_an_unreachable_monitor_fails() {
-        let (mut engine, handles) = engine_with(vec![("lg", "GSM77D4", lg())]);
+        let (mut engine, handles) = engine_with(vec![("lg", "TST1234", lg())]);
         handles[0].monitor().dead = true;
         assert!(engine.write(&write("lg", 0x10, 1)).is_err());
         assert_eq!(
@@ -479,13 +487,13 @@ mod tests {
 
     #[test]
     fn new_configuration_changes_the_layout() {
-        let (mut engine, _) = engine_with(vec![("lg", "GSM77D4", lg())]);
+        let (mut engine, _) = engine_with(vec![("lg", "TST1234", lg())]);
         assert_eq!(engine.refresh()[0].layout.name, "LG");
 
         let config = Config::parse(
             r#"
             [[monitor]]
-            match = ["GSM77D4"]
+            match = ["TST1234"]
             name = "Desk"
             [[monitor.input]]
             id = "laptop"
@@ -502,5 +510,60 @@ mod tests {
         // Still in force after the monitors are enumerated again.
         engine.rescan();
         assert_eq!(engine.refresh()[0].layout.name, "Desk");
+    }
+
+    #[test]
+    fn write_with_a_source_address_takes_the_raw_path() {
+        let (mut engine, handles) = engine_with(vec![("lg", "TST1234", lg())]);
+        let request = WriteRequest {
+            key: "lg".to_owned(),
+            code: 0xF4,
+            value: 0x90,
+            source: Some(0x50),
+        };
+        engine.write(&request).expect("write succeeds");
+        assert_eq!(handles[0].monitor().alt_writes, [(0x50, 0xF4, 0x90)]);
+        assert!(handles[0].monitor().writes.is_empty());
+    }
+
+    #[test]
+    fn refusal_for_lack_of_rights_is_reported_at_once() {
+        let (mut engine, handles) = engine_with(vec![("lg", "TST1234", lg())]);
+        handles[0].monitor().alt_error = Some(DdcError::of_kind(
+            DdcErrorKind::NeedsElevation,
+            "administrators only",
+        ));
+        let request = WriteRequest {
+            key: "lg".to_owned(),
+            code: 0xF4,
+            value: 0x90,
+            source: Some(0x50),
+        };
+        let error = engine.write(&request).expect_err("refused");
+        assert_eq!(error.kind, DdcErrorKind::NeedsElevation);
+        assert_eq!(
+            engine.backend_mut().enumerations,
+            1,
+            "looking again would not help"
+        );
+    }
+
+    #[test]
+    fn known_monitor_gets_its_builtin_profile() {
+        let (mut engine, handles) = engine_with(vec![("lg", "GSM77D4", lg())]);
+        let mut states = engine.refresh();
+        assert_eq!(states[0].layout.name, "LG 38WR85QC");
+        assert_eq!(
+            states[0]
+                .input
+                .map(|index| states[0].layout.inputs[index].id.as_str()),
+            Some("usbc")
+        );
+
+        let action = "input:hdmi1".parse().expect("valid action");
+        for request in action::apply(&mut states, Target::All, &action) {
+            engine.write(&request).expect("write succeeds");
+        }
+        assert_eq!(handles[0].monitor().alt_writes, [(0x50, 0xF4, 0x90)]);
     }
 }

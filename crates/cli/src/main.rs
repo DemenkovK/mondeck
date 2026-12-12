@@ -18,7 +18,7 @@ use mondeck_core::ddc::{Ddc, RetryPolicy, retry};
 use mondeck_core::engine::Engine;
 use mondeck_core::vcp::{self, VcpValue};
 use mondeck_win::ddc::WinBackend;
-use mondeck_win::settings;
+use mondeck_win::{process, settings};
 
 /// Codes whose value changes on its own (frequencies, usage time, change
 /// flags). They only add noise when looking for the effect of a setting.
@@ -57,7 +57,14 @@ enum Command {
     /// volume, mute, input, power.
     Get { code: String },
     /// Write a VCP code directly. Code as for `get`; value as a number.
-    Set { code: String, value: String },
+    Set {
+        code: String,
+        value: String,
+        /// Send from this DDC source address instead of the standard 0x51,
+        /// through the graphics driver. LG's input select wants 0x50.
+        #[arg(long)]
+        source: Option<String>,
+    },
     /// Run an action: brightness:+10, volume:30, mute, input:hdmi1,
     /// control:usb:pc.
     Do { action: String },
@@ -93,6 +100,7 @@ enum ConfigCommand {
 }
 
 fn main() -> std::process::ExitCode {
+    process::load_libraries_from_system_only();
     match run(Cli::parse()) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
@@ -165,7 +173,11 @@ fn run(cli: Cli) -> Result<()> {
         Command::List => list(&mut engine),
         Command::Caps => caps(&engine, cli.monitor),
         Command::Get { code } => get(&mut engine, cli.monitor, &code),
-        Command::Set { code, value } => set(&mut engine, cli.monitor, &code, &value),
+        Command::Set {
+            code,
+            value,
+            source,
+        } => set(&mut engine, cli.monitor, &code, &value, source.as_deref()),
         Command::Do { action } => perform(&mut engine, cli.monitor, &action),
         Command::Dump { all } => dump(&mut engine, cli.monitor, all),
         Command::Watch { interval, all } => watch(
@@ -194,13 +206,37 @@ fn code_of(text: &str) -> Result<u8> {
 
 fn list(engine: &mut WinEngine) -> Result<()> {
     let states = engine.refresh();
-    for (index, (session, state)) in engine.sessions().iter().zip(&states).enumerate() {
+    for (index, state) in states.iter().enumerate() {
+        let session = engine.session_mut(index).context("monitor disappeared")?;
         print!(
             "{}",
             output::monitor_summary(index + 1, &session.info, state)
         );
         if !session.complete {
             println!("   the monitor did not send its capabilities: inputs are unknown");
+        }
+        // Only of interest when some command has to bypass the Windows DDC
+        // interface.
+        let needs_bus = state
+            .layout
+            .inputs
+            .iter()
+            .any(|input| input.source.is_some())
+            || state
+                .layout
+                .controls
+                .iter()
+                .any(|control| control.options.iter().any(|option| option.source.is_some()));
+        if needs_bus {
+            match session.device.raw_bus() {
+                Ok(bus) if !bus.starts_with("Intel") || process::is_elevated() => {
+                    println!("   direct I2C: {bus}");
+                }
+                Ok(bus) => println!(
+                    "   direct I2C: {bus}; writing needs administrator rights, which this process lacks"
+                ),
+                Err(error) => println!("   direct I2C: unavailable: {error}"),
+            }
         }
     }
     for info in engine.unsupported() {
@@ -227,15 +263,28 @@ fn get(engine: &mut WinEngine, monitor: Option<usize>, code: &str) -> Result<()>
     Ok(())
 }
 
-fn set(engine: &mut WinEngine, monitor: Option<usize>, code: &str, value: &str) -> Result<()> {
+fn set(
+    engine: &mut WinEngine,
+    monitor: Option<usize>,
+    code: &str,
+    value: &str,
+    source: Option<&str>,
+) -> Result<()> {
     let code = code_of(code)?;
     let value = vcp::parse_value(value).ok_or_else(|| anyhow!("{value:?} is not a VCP value"))?;
+    let source = source
+        .map(|text| vcp::parse_code(text).ok_or_else(|| anyhow!("{text:?} is not an address")))
+        .transpose()?;
     let index = pick(engine, monitor)?;
     let session = engine.session_mut(index).context("monitor disappeared")?;
-    retry(RetryPolicy::default(), || {
-        session.device.set_vcp(code, value)
+    retry(RetryPolicy::default(), || match source {
+        Some(source) => session.device.set_vcp_from(source, code, value),
+        None => session.device.set_vcp(code, value),
     })?;
-    println!("0x{code:02X} = {value} (0x{value:04X})");
+    match source {
+        Some(source) => println!("0x{code:02X} = {value} (0x{value:04X}) from 0x{source:02X}"),
+        None => println!("0x{code:02X} = {value} (0x{value:04X})"),
+    }
     Ok(())
 }
 

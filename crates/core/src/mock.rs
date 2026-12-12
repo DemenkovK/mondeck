@@ -26,6 +26,10 @@ pub struct MockMonitor {
     pub reads: Vec<u8>,
     /// Successful writes, in order.
     pub writes: Vec<(u8, u16)>,
+    /// Successful writes from another source address: source, code, value.
+    pub alt_writes: Vec<(u8, u8, u16)>,
+    /// What a write from another source address fails with, if set.
+    pub alt_error: Option<DdcError>,
 }
 
 impl MockMonitor {
@@ -102,6 +106,16 @@ impl Ddc for MockDdc {
         monitor.writes.push((code, value));
         let maximum = monitor.values.get(&code).map_or(0, |reply| reply.maximum);
         monitor.values.insert(code, VcpValue::new(value, maximum));
+        Ok(())
+    }
+
+    fn set_vcp_from(&mut self, source: u8, code: u8, value: u16) -> Result<(), DdcError> {
+        let mut monitor = self.monitor();
+        if let Some(error) = monitor.alt_error.clone() {
+            return Err(error);
+        }
+        monitor.check(code)?;
+        monitor.alt_writes.push((source, code, value));
         Ok(())
     }
 }

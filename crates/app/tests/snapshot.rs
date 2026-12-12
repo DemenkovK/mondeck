@@ -105,6 +105,7 @@ fn choice(label: &str) -> Choice {
         label: label.to_owned(),
         code: 0x60,
         value: 0,
+        source: None,
     }
 }
 
@@ -127,6 +128,7 @@ fn sample_states() -> Vec<MonitorState> {
                 label: "USB".to_owned(),
                 options: vec![choice("Ноутбук"), choice("ПК")],
             }],
+            own_input: None,
         },
         online: true,
         brightness: Some(Level {
@@ -150,6 +152,7 @@ fn sample_states() -> Vec<MonitorState> {
             mute: true,
             inputs: vec![choice("DP 1"), choice("HDMI 1")],
             controls: Vec::new(),
+            own_input: None,
         },
         online: false,
         brightness: Some(Level {

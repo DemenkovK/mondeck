@@ -14,13 +14,14 @@ use std::time::{Duration, Instant};
 
 use mondeck_core::action::{self, Action, Amount, LevelKind, Switch, Target};
 use mondeck_core::config::Config;
+use mondeck_core::ddc::DdcErrorKind;
 use mondeck_core::state::MonitorState;
 use mondeck_core::worker::{Command, Event};
 use mondeck_win::hotkeys::HotkeyManager;
 use mondeck_win::instance::SingleInstance;
 use mondeck_win::screen::Screen;
 use mondeck_win::window::OwnerEvent;
-use mondeck_win::{autostart, screen, settings, shell, theme, window};
+use mondeck_win::{autostart, process, screen, settings, shell, theme, window};
 use slint::winit_030::winit::event::WindowEvent;
 use slint::winit_030::winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -134,6 +135,7 @@ fn post(action: impl FnOnce(&mut App) + Send + 'static) {
 
 /// Starts the application, or with `--quit` asks the running one to exit.
 pub fn run() -> ExitCode {
+    process::load_libraries_from_system_only();
     if std::env::args().any(|argument| argument == "--quit") {
         window::request_close(OWNER_CLASS);
         return ExitCode::SUCCESS;
@@ -226,7 +228,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     app.register_hotkeys(&config);
     if let Some(error) = config_error {
         // Shown when the flyout is opened; nothing pops up at logon.
-        app.set_notice(&format!("Конфигурация не загружена: {error}"), true);
+        app.set_notice(&format!("Конфигурация не загружена: {error}"), true, true);
     }
     app.request_refresh(true, false);
     APP.with(|cell| *cell.borrow_mut() = Some(app));
@@ -338,6 +340,12 @@ impl App {
         if writes.is_empty() {
             return;
         }
+        if matches!(action, Action::Level { .. }) {
+            // A slider produces these by the dozen.
+            log::debug!("{action:?}");
+        } else {
+            log::info!("{action:?}");
+        }
         self.generation += 1;
         for write in writes {
             self.worker.send(Command::Write(write));
@@ -409,12 +417,23 @@ impl App {
                 }
                 self.reprobe_if_due(guessed, silent);
             }
-            Event::WriteFailed { request, message } => {
+            Event::WriteFailed { request, error } => {
                 log::warn!(
-                    "write of 0x{:02X} to {} failed: {message}",
+                    "write of 0x{:02X} to {} failed: {error}",
                     request.code,
                     request.key
                 );
+                let text = match error.kind {
+                    DdcErrorKind::NeedsElevation => "Драйвер видеокарты разрешает эту команду \
+                        только программе с правами администратора. Установите mondeck \
+                        командой scripts\\install.ps1 -Elevated."
+                        .to_owned(),
+                    DdcErrorKind::Unsupported => {
+                        format!("Через эту видеокарту команду отправить нельзя: {error}")
+                    }
+                    DdcErrorKind::Failed => format!("Монитор не принял команду: {error}"),
+                };
+                self.announce(&text, true, false);
                 // The assumed state is wrong now; find out the real one.
                 self.request_refresh(true, false);
             }
@@ -640,16 +659,17 @@ impl App {
         }
     }
 
-    fn set_notice(&mut self, text: &str, problem: bool) {
+    /// Puts a notice at the top of the flyout. With `stays` it survives the
+    /// flyout being closed, for problems that last until something is fixed.
+    fn set_notice(&mut self, text: &str, problem: bool, stays: bool) {
         self.flyout.set_notice(text.into());
         self.flyout.set_notice_is_problem(problem);
-        // A problem stays on display until it is fixed.
-        self.notice_stays = problem;
+        self.notice_stays = stays;
     }
 
     /// Shows a notice to the user right now.
-    fn announce(&mut self, text: &str, problem: bool) {
-        self.set_notice(text, problem);
+    fn announce(&mut self, text: &str, problem: bool, stays: bool) {
+        self.set_notice(text, problem, stays);
         // An open flyout adjusts itself after its next frame.
         self.show_flyout();
     }
@@ -690,19 +710,19 @@ impl App {
                 self.worker.send(Command::Configure(config));
                 self.request_refresh(true, false);
                 if refused.is_empty() {
-                    self.announce("Конфигурация применена", false);
+                    self.announce("Конфигурация применена", false, false);
                 } else {
                     let text = format!(
                         "Конфигурация применена, но эти сочетания заняты другой программой: {}",
                         refused.join(", ")
                     );
-                    self.announce(&text, true);
+                    self.announce(&text, true, false);
                 }
                 log::info!("configuration reloaded");
             }
             Err(error) => {
                 log::warn!("{error}");
-                self.announce(&format!("Конфигурация не применена: {error}"), true);
+                self.announce(&format!("Конфигурация не применена: {error}"), true, true);
             }
         }
     }

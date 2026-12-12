@@ -1,6 +1,7 @@
 //! The configuration file (`config.toml`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use serde::Deserialize;
 
@@ -11,6 +12,16 @@ use crate::vcp;
 
 /// Commented template written when no configuration file exists yet.
 pub const DEFAULT_CONFIG: &str = include_str!("default_config.toml");
+
+/// Profiles that ship with the program, for monitors known to need one.
+pub fn builtin_profiles() -> &'static [Profile] {
+    static PROFILES: OnceLock<Vec<Profile>> = OnceLock::new();
+    PROFILES.get_or_init(|| {
+        Config::parse(include_str!("builtin_profiles.toml"))
+            .expect("the built-in profiles are valid; a test checks them")
+            .monitors
+    })
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -69,6 +80,14 @@ pub struct InputDef {
     #[serde(default = "default_input_code")]
     pub code: u8,
     pub value: u16,
+    /// DDC source address to send the command from, for monitors that only
+    /// take it from another one than the standard 0x51.
+    #[serde(default)]
+    pub source: Option<u8>,
+    /// Hardware id the monitor reports when this computer is connected to
+    /// this input, e.g. `GSM77D4`.
+    #[serde(default)]
+    pub seen_as: Option<String>,
 }
 
 fn default_input_code() -> u8 {
@@ -82,6 +101,9 @@ pub struct ControlDef {
     #[serde(default)]
     pub name: Option<String>,
     pub code: u8,
+    /// DDC source address for all options; see [`InputDef::source`].
+    #[serde(default)]
+    pub source: Option<u8>,
     pub options: Vec<OptionDef>,
 }
 
@@ -102,17 +124,21 @@ impl Config {
         Ok(config)
     }
 
-    /// The first profile that matches the monitor.
+    /// The first profile that matches the monitor: one from this
+    /// configuration, or else a built-in one.
     pub fn profile_for(&self, info: &MonitorInfo) -> Option<&Profile> {
-        self.monitors.iter().find(|profile| {
-            profile.matches.iter().any(|pattern| {
-                pattern == "*"
-                    || info
-                        .hardware_id
-                        .as_deref()
-                        .is_some_and(|id| id.eq_ignore_ascii_case(pattern))
+        self.monitors
+            .iter()
+            .chain(builtin_profiles())
+            .find(|profile| {
+                profile.matches.iter().any(|pattern| {
+                    pattern == "*"
+                        || info
+                            .hardware_id
+                            .as_deref()
+                            .is_some_and(|id| id.eq_ignore_ascii_case(pattern))
+                })
             })
-        })
     }
 
     /// Hotkeys with their actions, ordered by key combination.
@@ -399,5 +425,76 @@ mod tests {
             .contains("used twice")
         );
         assert!(Config::parse(&control("{ id = \"a\", value = 1 }")).is_ok());
+    }
+
+    #[test]
+    fn source_address_and_own_hardware_id_are_read() {
+        let config = Config::parse(
+            r#"
+            [[monitor]]
+            match = ["*"]
+
+            [[monitor.input]]
+            id = "usbc"
+            code = 0xF4
+            source = 0x50
+            value = 0xD1
+            seen_as = "GSM77D4"
+
+            [[monitor.input]]
+            id = "plain"
+            value = 0x11
+
+            [[monitor.control]]
+            id = "usb"
+            code = 0xE7
+            source = 0x50
+            options = [{ id = "a", value = 1 }]
+            "#,
+        )
+        .expect("valid configuration");
+        let profile = &config.monitors[0];
+        assert_eq!(profile.inputs[0].source, Some(0x50));
+        assert_eq!(profile.inputs[0].seen_as.as_deref(), Some("GSM77D4"));
+        assert_eq!(profile.inputs[1].source, None);
+        assert_eq!(profile.inputs[1].seen_as, None);
+        assert_eq!(profile.controls[0].source, Some(0x50));
+    }
+
+    #[test]
+    fn builtin_profiles_are_valid_and_cover_the_lg() {
+        let profiles = builtin_profiles();
+        assert!(!profiles.is_empty());
+        let config = Config::default();
+        for id in ["GSM77D2", "GSM77D3", "GSM77D4"] {
+            let profile = config.profile_for(&info(id)).expect("built-in profile");
+            assert_eq!(profile.name.as_deref(), Some("LG 38WR85QC"));
+            assert_eq!(profile.inputs.len(), 4);
+            assert!(
+                profile
+                    .inputs
+                    .iter()
+                    .all(|input| input.code == 0xF4 && input.source == Some(0x50))
+            );
+        }
+    }
+
+    #[test]
+    fn own_profile_wins_over_a_builtin_one() {
+        let config = Config::parse("[[monitor]]\nmatch = [\"GSM77D4\"]\nname = \"Mine\"\n")
+            .expect("valid configuration");
+        assert_eq!(
+            config
+                .profile_for(&info("GSM77D4"))
+                .and_then(|p| p.name.as_deref()),
+            Some("Mine")
+        );
+        // The other inputs of the same monitor still get the built-in one.
+        assert_eq!(
+            config
+                .profile_for(&info("GSM77D2"))
+                .and_then(|p| p.name.as_deref()),
+            Some("LG 38WR85QC")
+        );
     }
 }

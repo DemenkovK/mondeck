@@ -16,6 +16,9 @@ pub struct Choice {
     pub label: String,
     pub code: u8,
     pub value: u16,
+    /// DDC source address the monitor wants for this command, when it is not
+    /// the standard one.
+    pub source: Option<u8>,
 }
 
 /// A profile-defined group of choices, e.g. the USB upstream port of a KVM.
@@ -33,6 +36,10 @@ pub struct MonitorLayout {
     pub volume: bool,
     pub mute: bool,
     pub inputs: Vec<Choice>,
+    /// Index of the input this computer is connected to, when the profile
+    /// tells. A monitor on that input is taken to be showing it, which is
+    /// more than can be read back from monitors that misreport their input.
+    pub own_input: Option<usize>,
     pub controls: Vec<Control>,
 }
 
@@ -58,6 +65,7 @@ pub fn resolve(
                 label: input.name.clone().unwrap_or_else(|| input.id.clone()),
                 code: input.code,
                 value: input.value,
+                source: input.source,
             })
             .collect(),
         _ => capabilities
@@ -68,9 +76,22 @@ pub fn resolve(
                 label: vcp::input_label(value),
                 code: vcp::INPUT_SOURCE,
                 value,
+                source: None,
             })
             .collect(),
     };
+
+    // The same monitor reports a different hardware id on each of its inputs.
+    let own_input = profile
+        .zip(info.hardware_id.as_deref())
+        .and_then(|(profile, seen)| {
+            profile.inputs.iter().position(|input| {
+                input
+                    .seen_as
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(seen))
+            })
+        });
 
     let controls = profile
         .map(|profile| {
@@ -88,6 +109,7 @@ pub fn resolve(
                             label: option.name.clone().unwrap_or_else(|| option.id.clone()),
                             code: control.code,
                             value: option.value,
+                            source: control.source,
                         })
                         .collect(),
                 })
@@ -101,6 +123,7 @@ pub fn resolve(
         volume: capabilities.supports(vcp::VOLUME),
         mute: capabilities.supports(vcp::MUTE),
         inputs,
+        own_input,
         controls,
     }
 }
@@ -192,13 +215,15 @@ mod tests {
                     id: "laptop".to_owned(),
                     label: "USB-C".to_owned(),
                     code: 0x60,
-                    value: 0x10
+                    value: 0x10,
+                    source: None,
                 },
                 Choice {
                     id: "pc".to_owned(),
                     label: "pc".to_owned(),
                     code: 0xF4,
-                    value: 0x90
+                    value: 0x90,
+                    source: None,
                 },
             ]
         );
@@ -212,13 +237,15 @@ mod tests {
                         id: "c".to_owned(),
                         label: "USB-C".to_owned(),
                         code: 0xE7,
-                        value: 1
+                        value: 1,
+                        source: None,
                     },
                     Choice {
                         id: "b".to_owned(),
                         label: "b".to_owned(),
                         code: 0xE7,
-                        value: 2
+                        value: 2,
+                        source: None,
                     },
                 ],
             }]
@@ -235,5 +262,55 @@ mod tests {
         let layout = resolve(&info, &capabilities, config.profile_for(&info));
         assert_eq!(layout.name, "Desk");
         assert_eq!(layout.inputs.len(), 4);
+    }
+
+    #[test]
+    fn builtin_lg_profile_marks_the_input_of_this_computer() {
+        let config = Config::default();
+        let (mut info, capabilities) = lg();
+        let own = |info: &MonitorInfo| {
+            let layout = resolve(info, &capabilities, config.profile_for(info));
+            layout
+                .own_input
+                .map(|index| layout.inputs[index].id.clone())
+        };
+        assert_eq!(own(&info).as_deref(), Some("usbc"));
+        info.hardware_id = Some("gsm77d2".to_owned());
+        assert_eq!(own(&info).as_deref(), Some("hdmi1"));
+        info.hardware_id = Some("GSM77D3".to_owned());
+        assert_eq!(own(&info).as_deref(), Some("dp"));
+    }
+
+    #[test]
+    fn builtin_lg_profile_sends_inputs_from_the_vendor_address() {
+        let config = Config::default();
+        let (info, capabilities) = lg();
+        let layout = resolve(&info, &capabilities, config.profile_for(&info));
+        let inputs: Vec<(&str, u8, u16, Option<u8>)> = layout
+            .inputs
+            .iter()
+            .map(|input| (input.label.as_str(), input.code, input.value, input.source))
+            .collect();
+        assert_eq!(
+            inputs,
+            [
+                ("HDMI 1", 0xF4, 0x90, Some(0x50)),
+                ("HDMI 2", 0xF4, 0x91, Some(0x50)),
+                ("DP", 0xF4, 0xD0, Some(0x50)),
+                ("USB-C", 0xF4, 0xD1, Some(0x50)),
+            ]
+        );
+    }
+
+    #[test]
+    fn own_input_is_unknown_without_a_matching_hardware_id() {
+        let config = Config::default();
+        let (mut info, capabilities) = lg();
+        let profile = config.profile_for(&info);
+        info.hardware_id = Some("DEL4321".to_owned());
+        assert_eq!(resolve(&info, &capabilities, profile).own_input, None);
+        info.hardware_id = None;
+        assert_eq!(resolve(&info, &capabilities, profile).own_input, None);
+        assert_eq!(resolve(&info, &capabilities, None).own_input, None);
     }
 }
