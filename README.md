@@ -37,7 +37,8 @@ network: each computer talks to the monitor through its own cable.
 Everything was tried on one LG 38WR85QC with two computers: a laptop that has
 both Intel and NVIDIA graphics, each behind a USB-C port of its own, and a
 desktop with NVIDIA graphics on HDMI. Inputs were switched between USB-C and
-HDMI 1. Reports about other monitors and graphics cards are welcome.
+HDMI 1, through Intel and through NVIDIA. Reports about other monitors and
+graphics cards are welcome.
 
 ## Install
 
@@ -273,6 +274,9 @@ Found on an LG 38WR85QC. Other LG monitors are reported to behave alike.
   further layouts to switch to this way, and no picture in picture.
 - Which input fills the second part is a setting of its own in the monitor's
   menu. Set it there once; the monitor keeps it. No command for it is known.
+- Switching the main input to the one that fills the second part swaps the
+  two parts. With both computers on screen, the button of the other
+  computer's input therefore changes sides.
 - In each mode the monitor describes itself differently to the computers.
   For two halves it asks for `1920x1600`. For two thirds it keeps asking for
   the whole `3840x1600` and fits that picture into its part itself, with
