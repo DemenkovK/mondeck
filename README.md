@@ -32,6 +32,7 @@ network: each computer talks to the monitor through its own cable.
 | Brightness, volume, mute | Any monitor that answers DDC/CI. These are standard codes. |
 | Inputs | Any monitor that switches on the standard code `0x60`. For the LG 38WR85QC, which does not, a profile is built in; see [LG](#lg-inputs-and-the-usb-port). |
 | USB port of the KVM | LG 38WR85QC, built in. Other LG monitors with the feature most likely take the same command, with a profile of your own. |
+| Picture by picture | LG 38WR85QC, built in. |
 
 Everything was tried on one LG 38WR85QC, connected to Intel graphics over
 USB-C. Inputs were switched between USB-C and HDMI 1. The path through NVIDIA
@@ -259,6 +260,16 @@ Found on an LG 38WR85QC. Other LG monitors are reported to behave alike.
   `0xA1` is set, which is how to tell whether another LG monitor has it.
 - For several seconds after a flip the monitor answers DDC slowly or not at
   all.
+
+**Picture by picture**
+
+- VCP code `0xD7`, from the standard address: `1` is off, `5` splits the
+  screen into two halves, `3` into two thirds and a third. The code reads
+  back the value that is set. This monitor ignored `2` and `4`.
+- Over USB-C the monitor keeps offering the computer the same resolutions as
+  before, none of which fits half the screen. The picture keeps its shape in
+  its part, with unused space above and below, until the resolution is
+  changed in Windows. For two thirds, `2560x1600` fits.
 
 The profile for this model is built in; there is nothing to configure.
 

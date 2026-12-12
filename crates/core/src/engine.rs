@@ -690,7 +690,7 @@ mod tests {
         let (mut engine, handles) = engine_with(vec![("lg", "GSM77D4", lg_with_usb_switch())]);
         let mut states = engine.refresh();
         assert_eq!(states[0].brightness.map(|level| level.value), Some(35));
-        assert_eq!(states[0].controls, [Some(0)]);
+        assert_eq!(states[0].controls[0], Some(0));
 
         for action in ["brightness:80", "mute:on", "control:usb:usbb"] {
             let action = action.parse().expect("valid action");
@@ -704,7 +704,26 @@ mod tests {
         assert!(!states[0].online);
         assert_eq!(states[0].brightness.map(|level| level.value), Some(80));
         assert_eq!(states[0].muted, Some(true));
-        assert_eq!(states[0].controls, [Some(1)], "USB-B, as written");
+        assert_eq!(states[0].controls[0], Some(1), "USB-B, as written");
+    }
+
+    #[test]
+    fn builtin_profile_splits_the_screen_of_the_lg() {
+        let monitor = lg_with_usb_switch().with_value(0xD7, 1, 255);
+        let (mut engine, handles) = engine_with(vec![("lg", "GSM77D4", monitor)]);
+        let mut states = engine.refresh();
+        let selected = |states: &[MonitorState]| {
+            let pbp = &states[0].layout.controls[1];
+            states[0].controls[1].map(|index| pbp.options[index].id.clone())
+        };
+        assert_eq!(selected(&states).as_deref(), Some("off"));
+
+        let halves = "control:pbp:half".parse().expect("valid action");
+        for request in action::apply(&mut states, Target::All, &halves) {
+            engine.write(&request).expect("write succeeds");
+        }
+        assert_eq!(handles[0].monitor().writes, [(0xD7, 5)]);
+        assert_eq!(selected(&engine.refresh()).as_deref(), Some("half"));
     }
 
     #[test]

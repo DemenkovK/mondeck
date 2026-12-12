@@ -568,6 +568,17 @@ mod tests {
                 .map(|option| (option.id.as_str(), option.value))
                 .collect();
             assert_eq!(options, [("usbc", 1), ("usbb", 0)]);
+
+            // Picture by picture is an ordinary control: each option has the
+            // value to write, which is also what the code then reads.
+            let pbp = &profile.controls[1];
+            assert_eq!((pbp.id.as_str(), pbp.code, pbp.toggle), ("pbp", 0xD7, None));
+            let options: Vec<(&str, u16)> = pbp
+                .options
+                .iter()
+                .map(|option| (option.id.as_str(), option.value))
+                .collect();
+            assert_eq!(options, [("off", 1), ("half", 5), ("wide", 3)]);
         }
     }
 

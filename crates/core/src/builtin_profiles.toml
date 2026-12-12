@@ -61,3 +61,20 @@ options = [
     { id = "usbc", name = "USB-C", value = 1 },
     { id = "usbb", name = "USB-B", value = 0 },
 ]
+
+# Picture by picture: two inputs side by side. VCP 0xD7 through the standard
+# address takes 1 (off), 5 (two halves) and 3 (two thirds and a third), and
+# reads back the one that is set. The monitor ignored 2 and 4.
+#
+# The monitor does not offer the computer a resolution that fits its part of
+# the screen. Until the resolution is changed in Windows, the picture keeps
+# its shape there, with unused space above and below.
+[[monitor.control]]
+id = "pbp"
+name = "PBP"
+code = 0xD7
+options = [
+    { id = "off", name = "Off", value = 1 },
+    { id = "half", name = "1:1", value = 5 },
+    { id = "wide", name = "2:1", value = 3 },
+]
