@@ -1,95 +1,134 @@
 # mondeck
 
-Управление монитором из трея Windows: яркость, громкость, активный вход и
-переключатели вроде KVM. Работает по DDC/CI, то есть с любым монитором,
-который отвечает на эти команды.
+Monitor controls in the Windows notification area: brightness, volume, the
+active input, and switches such as the USB port of a built-in KVM. mondeck
+talks to the monitor over DDC/CI, the control channel that runs alongside the
+picture in the video cable, so it needs no extra cable and no vendor software.
 
-Написан для связки «ноутбук по USB-C + стационарный ПК по HDMI на одном
-мониторе»: копия программы стоит на каждом компьютере, и с любого из них можно
-переключить монитор на другой.
+It was written for one monitor shared by two computers, a laptop on USB-C and a
+desktop on HDMI. A copy runs on each of them, and either one can hand the
+monitor to the other or take it back.
 
-## Что умеет
+[![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev)
 
-- Панель у области уведомлений: ползунки яркости и громкости, выключение звука,
-  кнопки входов, переключатели из профиля монитора.
-- Глобальные горячие клавиши для тех же действий.
-- `mondeckctl` — то же из командной строки, плюс инструменты для изучения
-  монитора: что он поддерживает и какие значения меняются.
-- Автозапуск, тёмная и светлая тема по настройке Windows.
+## What it does
 
-Чего нет: яркости встроенного экрана ноутбука (у него нет DDC/CI, для него
-есть клавиши Windows) и управления по сети между компьютерами.
+- A panel next to the notification area with sliders for brightness and
+  volume, mute, buttons for the inputs, and the switches of the monitor's
+  profile.
+- Global hotkeys for the same actions.
+- `mondeckctl`, the same from the command line, plus tools for finding out
+  what a monitor supports and which values change when a setting does.
+- Dark and light colours as Windows is set, in English or Russian.
 
-## Установка
+It does not set the brightness of a laptop's own screen, which has no DDC/CI
+and has keys of its own, and it does not reach another computer over the
+network: each computer talks to the monitor through its own cable.
 
-Собрать из исходников и установить для текущего пользователя:
+## Which monitors
+
+| Feature | Works with |
+|---|---|
+| Brightness, volume, mute | Any monitor that answers DDC/CI. These are standard codes. |
+| Inputs | Any monitor that switches on the standard code `0x60`. For the LG 38WR85QC, which does not, a profile is built in; see [LG](#lg-inputs-and-the-usb-port). |
+| USB port of the KVM | LG 38WR85QC, built in. Other LG monitors with the feature most likely take the same command, with a profile of your own. |
+
+Everything was tried on one LG 38WR85QC, connected to Intel graphics over
+USB-C. Inputs were switched between USB-C and HDMI 1. The path through NVIDIA
+graphics is written from NVIDIA's documentation and has not met a monitor yet.
+Reports about other monitors and graphics cards are welcome.
+
+## Install
+
+Download `mondeck-<version>-x64.msi` from the
+[latest release](https://github.com/DemenkovK/mondeck/releases/latest) and run
+it. Windows asks for administrator consent once; the installer has no
+questions of its own. When it is done, the mondeck icon is in the notification
+area and the panel is open.
+
+The installer
+
+- copies `mondeck.exe` and `mondeckctl.exe` to `C:\Program Files\mondeck`,
+- adds mondeck to the Start menu,
+- puts that folder on the search path, so that `mondeckctl` works in every
+  terminal opened afterwards,
+- makes mondeck start with Windows for the user who installs it. The menu of
+  the icon switches that off.
+
+The installer is not signed. Windows may therefore say that it "protected
+your PC": choose "More info", then "Run anyway".
+
+To update, run the installer of the newer version; your settings stay. To
+remove mondeck, use "Installed apps" in the Windows settings. The
+configuration and the log stay in `%APPDATA%\mondeck` and
+`%LOCALAPPDATA%\mondeck`.
+
+For an unattended installation, which does not start the program:
 
 ```powershell
-.\scripts\install.ps1
+msiexec /i mondeck-<version>-x64.msi /qn
 ```
 
-Взять последний релиз с GitHub, без Rust на машине (нужен `gh`):
+The release also has the two programs in a zip file, for use without
+installing. "Run as administrator" is only offered for an installed copy.
 
-```powershell
-.\scripts\install.ps1 -Release
-```
+## Use
 
-Программы попадают в `%LOCALAPPDATA%\Programs\mondeck`. Автозапуск включается в
-меню значка: «Запускать вместе с Windows».
+- A click on the icon opens the panel. Escape, a click elsewhere or another
+  click on the icon closes it.
+- Drag a slider, or turn the mouse wheel over it.
+- A click on the speaker mutes and unmutes.
+- A right click on the icon gives the menu: start with Windows, run as
+  administrator, the configuration, quit.
 
-### Установка с правами администратора
+A monitor takes about 50 ms for a command. While a slider moves, the values in
+between are skipped and the monitor gets the latest one.
 
-```powershell
-.\scripts\install.ps1 -Elevated
-```
+### Run as administrator
 
-Нужна там, где драйвер видеокарты разрешает отправлять монитору команду
-переключения входа только администратору. Так ведёт себя Intel; у NVIDIA прав
-не требуется. Программа ставится в `Program Files` и запускается при входе
-заданием Планировщика с наивысшими правами. Windows спрашивает согласие один
-раз, при установке. Ключи `-Elevated` и `-Release` можно сочетать.
+Some graphics drivers let only administrators send the command that certain
+monitors need for switching inputs. Intel's driver is one of them; NVIDIA's is
+not. When that is the case, the panel says so on the first attempt, and
+`mondeckctl list` shows it in its `direct I2C` line.
 
-Нужна ли такая установка, показывает `mondeckctl list`: строка `direct I2C`
-сообщит, что для записи не хватает прав.
+"Run as administrator" in the menu of the icon then makes mondeck run with
+those rights. Windows asks for consent once. After that mondeck starts as
+before, without a prompt: it registers a scheduled task named `mondeck` that
+starts it with the highest privileges, and every ordinary start hands over to
+that task. Switching the menu item off removes the task.
 
-Удалить программу в любом варианте: `.\scripts\uninstall.ps1`.
-Остановить работающую копию: «Выход» в меню значка или `mondeck.exe --quit`.
+The item is there for a copy installed under `Program Files`, where other
+programs cannot replace the file that gets the rights. The task belongs to one
+user account, which must be an administrator of the computer.
 
-## Как пользоваться
+## Configuration
 
-- Щелчок по значку открывает панель. Она закрывается по Esc, по щелчку мимо и
-  по повторному щелчку по значку.
-- Ползунки можно тянуть и крутить колесом мыши.
-- Щелчок по значку динамика выключает и включает звук.
-- Правый щелчок по значку: автозапуск, конфигурация, выход.
-
-Монитор принимает команду примерно за 50 мс, поэтому при движении ползунка
-промежуточные значения пропускаются: монитору уходит последнее.
-
-## Конфигурация
-
-Файл `%APPDATA%\mondeck\config.toml` создаётся при первом запуске и состоит из
-примеров с пояснениями. Открыть его можно из меню значка. После правки:
-«Перечитать конфигурацию». Проверить, не запуская программу:
+`%APPDATA%\mondeck\config.toml` is created on the first start and consists of
+examples with explanations. The menu of the icon opens it; "Reload
+configuration" applies it. To check it without the program:
 
 ```powershell
 mondeckctl config check
 ```
 
-Без профиля программа показывает то, что монитор сообщает сам. Профиль нужен,
-чтобы дать входам свои названия, убрать лишние и добавить переключатели. Для
-мониторов, которым без профиля не обойтись, он встроен в программу; свой
-профиль для того же монитора его заменяет.
+Without a profile, mondeck shows what the monitor says about itself. A profile
+gives the inputs names of your own, leaves out inputs that do not exist, and
+adds switches. For monitors that cannot do without one, the profile is built
+in, and a profile of yours for the same monitor replaces it.
 
 ```toml
+[general]
+language = "auto"   # or "en", "ru"
+
 [hotkeys]
 "Ctrl+Alt+Up" = "brightness:+10"
 "Ctrl+Alt+Down" = "brightness:-10"
 "Ctrl+Alt+1" = "input:usbc"
 "Ctrl+Alt+2" = "input:hdmi1"
+"Ctrl+Alt+U" = "control:usb:usbc"
 
 [[monitor]]
-# У монитора свой идентификатор на каждом входе: перечислите все.
+# A monitor has a different id on each of its inputs: list all of them.
 match = ["GSM77D2", "GSM77D3", "GSM77D4"]
 name = "LG 38WR85QC"
 
@@ -108,138 +147,157 @@ code = 0xF4
 source = 0x50
 value = 0x90
 seen_as = "GSM77D2"
+
+[[monitor.control]]
+id = "usb"
+name = "USB"
+code = 0x55
+toggle = 3
+options = [{ id = "usbc", name = "USB-C", value = 1 }, { id = "usbb", name = "USB-B", value = 0 }]
 ```
 
-Поля входа:
+Fields of an input:
 
-| Поле | Смысл |
+| Field | Meaning |
 |---|---|
-| `id` | Имя для действий и горячих клавиш. |
-| `name` | Подпись кнопки. |
-| `code` | Код VCP, которым вход включается. По умолчанию стандартный `0x60`. |
-| `value` | Значение для этого входа. |
-| `source` | Адрес отправителя DDC, если монитору нужен не стандартный `0x51`. Такая команда идёт в обход Windows, напрямую через драйвер видеокарты. |
-| `seen_as` | Идентификатор, под которым монитор виден с этого входа. По нему программа понимает, какой вход «свой», если монитор сам об этом не сообщает. |
+| `id` | Name for actions and hotkeys. |
+| `name` | Label of the button. |
+| `code` | VCP code that selects the input. The standard `0x60` unless given. |
+| `value` | Value for this input. |
+| `source` | DDC source address, for a monitor that wants another one than the standard `0x51`. Such a command bypasses Windows and goes directly through the graphics driver. |
+| `seen_as` | Hardware id under which the monitor appears on this input. It tells mondeck which input is this computer's own, when the monitor does not say. |
 
-Действия: `brightness:40`, `brightness:+10`, `volume:-5`, `mute`, `mute:on`,
-`mute:off`, `input:<id>`, `control:<id>:<опция>`, `flyout`.
+Fields of a control:
 
-Удержание клавиши для относительных действий (`+10`, `-5`) повторяет их.
+| Field | Meaning |
+|---|---|
+| `id`, `name` | As for an input. |
+| `code` | VCP code of the switch. |
+| `options` | The positions of the switch, each with an `id`, a `name` and the `value` to write. |
+| `toggle` | For a feature that only flips, whatever is written to it: the value to write for a flip. The `value` of each of the two options is then what the code reads back in that position, and mondeck writes only when the monitor is in the other one. |
+| `source` | As for an input. |
+
+Actions: `brightness:40`, `brightness:+10`, `volume:-5`, `mute`, `mute:on`,
+`mute:off`, `input:<id>`, `control:<id>:<option>`, `flyout`. A hotkey for a
+relative action (`+10`, `-5`) repeats while it is held.
 
 ## mondeckctl
 
 ```text
-mondeckctl list                 мониторы, текущие значения, id входов
-mondeckctl caps                 что монитор объявляет поддерживаемым
-mondeckctl get brightness       прочитать значение (имя или код: 0x10)
-mondeckctl set 0x62 30          записать код VCP напрямую
+mondeckctl list                 monitors, current values, ids of inputs and switches
+mondeckctl caps                 what a monitor says it supports
+mondeckctl get brightness       read a value, by name or by code: 0x10
+mondeckctl set 0x62 30          write a VCP code directly
 mondeckctl set 0xF4 0x90 --source 0x50
-                                то же с другим адресом отправителя
-mondeckctl do input:hdmi1       выполнить действие, как по горячей клавише
-mondeckctl dump                 прочитать все объявленные коды
-mondeckctl watch                печатать коды, значения которых меняются
-mondeckctl config path|check    путь к файлу настроек, проверка
+                                the same from another source address
+mondeckctl do input:hdmi1       run an action, as a hotkey would
+mondeckctl dump                 read every code the monitor lists
+mondeckctl watch                print the codes whose values change
+mondeckctl config path|check    where the configuration is; check it
 ```
 
-`-m N` выбирает монитор по номеру из `list`, `-v` показывает сбои обмена.
+`-m N` picks a monitor by its number in `list`; `-v` reports what goes wrong
+on the way. Where input switching needs administrator rights, so does
+`mondeckctl`: run it from a terminal opened as administrator.
 
-## Как узнать коды своего монитора
+## Finding the codes of your monitor
 
-Стандарт MCCS описывает яркость (`0x10`), громкость (`0x62`), выключение звука
-(`0x8D`) и вход (`0x60`). Всё остальное производитель кодирует по-своему.
+MCCS, the standard, defines brightness (`0x10`), volume (`0x62`), mute (`0x8D`)
+and the input (`0x60`). Everything else is the manufacturer's own.
 
-**Вход.** `mondeckctl list` показывает значения, которые монитор сам перечисляет
-для `0x60`. Проверить, что запись в него действительно переключает вход:
+**The input.** `mondeckctl list` shows the values the monitor lists for
+`0x60`. To see whether writing one really switches:
 
 ```powershell
 mondeckctl set 0x60 0x11
 ```
 
-Если монитор не реагирует, ему нужна своя команда; см. раздел про LG ниже.
+If the monitor does not react, it wants a command of its own; the section on
+LG below shows one.
 
-**Переключатель (KVM и подобное).** Запустите
+**A switch.** Start
 
 ```powershell
-mondeckctl watch
+mondeckctl watch --all
 ```
 
-и поменяйте настройку в экранном меню монитора. Строка вида
-`0xE7: 1 (0x0001) -> 2 (0x0002)` показывает код и оба значения. Один обход всех
-кодов занимает несколько секунд, поэтому каждое положение держите секунд по
-десять. Найденное записывается в профиль:
+and change the setting in the monitor's own menu. A line such as
+`0xE7: 1 (0x0001) -> 2 (0x0002)` gives the code and both values. One pass over
+all codes takes a while, so leave the setting in each position for some time.
+`--all` is needed for codes the monitor does not list, and vendor codes often
+are not listed. What you find goes into the profile as a `[[monitor.control]]`.
 
-```toml
-[[monitor.control]]
-id = "usb"
-name = "USB"
-code = 0xE7
-options = [{ id = "c", name = "USB-C", value = 1 }, { id = "b", name = "USB-B", value = 2 }]
-```
+## LG: inputs and the USB port
 
-Числа в этом примере условные.
+Found on an LG 38WR85QC. Other LG monitors are reported to behave alike.
 
-## LG и переключение входа
+**Inputs**
 
-Проверено на LG 38WR85QC; у других моделей LG поведение, судя по описаниям,
-такое же.
+- The monitor lists the standard input select `0x60` and answers reads of it,
+  but ignores writes. What it reads does not change with the input either.
+- LG's own command switches: VCP code `0xF4`, sent from DDC source address
+  `0x50` instead of the standard `0x51`. The values are `0x90` for HDMI 1,
+  `0x91` for HDMI 2, `0xD0` for DisplayPort and `0xD1` for USB-C. The first and
+  the last were confirmed on the device; the other two follow LG's numbering.
+- The same `0xF4` from the standard address is ignored, and the DDC interface
+  of Windows cannot send from another one. So the command is written straight
+  to the monitor's I2C bus through the library of the graphics card's maker:
+  `ControlLib.dll` for Intel, `nvapi64.dll` for NVIDIA.
+- Intel allows that write only to a process with administrator rights; hence
+  [Run as administrator](#run-as-administrator).
+- The command also arrives while the monitor shows another input, so a
+  computer can take the monitor back.
+- After a switch the monitor shows its input list for a few seconds.
 
-- Монитор объявляет стандартный вход `0x60` и отвечает на его чтение, но
-  запись в него игнорирует. Прочитанное значение не меняется при смене входа.
-- Вход переключает собственная команда LG: код `0xF4`, отправленный с адресом
-  отправителя `0x50` вместо стандартного `0x51`. Значения: `0x90` HDMI 1,
-  `0x91` HDMI 2, `0xD0` DisplayPort, `0xD1` USB-C. Первое и последнее
-  подтверждены на устройстве, два других взяты из нумерации LG.
-- Тот же `0xF4` со стандартным адресом монитор тоже игнорирует, а интерфейс
-  DDC в Windows другого адреса не умеет. Поэтому команда пишется прямо в шину
-  I2C монитора через библиотеку производителя видеокарты: `ControlLib.dll` у
-  Intel, `nvapi64.dll` у NVIDIA.
-- Intel разрешает такую запись только процессу с правами администратора,
-  отсюда установка с `-Elevated`.
-- Команда доходит и тогда, когда монитор показывает другой вход, так что
-  компьютер может «забрать» монитор себе.
-- После переключения монитор на несколько секунд показывает своё меню
-  «Список ввода».
-- Порт USB (KVM) следует за входом сам. Отдельного кода для него среди
-  объявленных монитором не нашлось.
+**USB port**
 
-Профиль для этой модели встроен, настраивать ничего не нужно.
+- The monitor moves its USB port along with the input by itself. To move it
+  alone, VCP code `0x55` flips it between USB-C and USB-B on any write, from
+  the standard address and without special rights.
+- The code reads `1` on USB-C and `0` on USB-B, as seen from the USB-C input.
+- LG's own software writes `3` and offers the feature when bit `0x2000` of VCP
+  `0xA1` is set, which is how to tell whether another LG monitor has it.
+- For several seconds after a flip the monitor answers DDC slowly or not at
+  all.
 
-## Устройство
+The profile for this model is built in; there is nothing to configure.
 
-Четыре крейта и вспомогательный пятый:
+## How it is built
 
-| Крейт | Что в нём |
+Four crates and a small fifth:
+
+| Crate | Contents |
 |---|---|
-| `mondeck-core` | Вся логика без обращения к железу: разбор возможностей MCCS и EDID, конфигурация и встроенные профили, действия, состояние монитора, очередь записей, движок, цикл команд. Работает через трейты `Ddc` и `Backend`. |
-| `mondeck-win` | Обращения к Win32: DDC/CI через dxva2, прямой доступ к I2C через Intel и NVIDIA, горячие клавиши, автозапуск, работа с окнами. Весь `unsafe` проекта здесь. |
-| `mondeckctl` | Консольная утилита. |
-| `mondeck` | Программа в трее: интерфейс на Slint и связка с остальным. |
-| `mondeck-icon` | Значок, нарисованный кодом: для трея в нужном размере и для `.ico` файла программы. |
+| `mondeck-core` | All logic that needs no hardware: parsing of MCCS capabilities and EDID, the configuration and the built-in profiles, actions, the state of a monitor, the queue of writes, the engine, the command loop. It works through the traits `Ddc` and `Backend`. |
+| `mondeck-win` | The calls into Win32: DDC/CI through dxva2, direct I2C through Intel and NVIDIA, hotkeys, start with Windows, the scheduled task, windows. All `unsafe` code of the project is here. |
+| `mondeckctl` | The command line tool. |
+| `mondeck` | The program for the notification area: the Slint interface and what ties it to the rest. |
+| `mondeck-icon` | The icon, drawn by code: for the notification area at the size needed, and as the `.ico` of the program. |
 
-Как это работает в программе:
+How the program works:
 
-- Поток интерфейса не обращается к монитору. Он меняет своё представление о
-  состоянии сразу и отправляет записи потоку DDC, а тот отчитывается событиями.
-- Поток DDC сливает накопившиеся записи по паре «монитор + код» и выполняет
-  записи раньше чтения, чтобы отчёт их уже учитывал.
-- Запрос возможностей монитора идёт около двух секунд и иногда срывается.
-  Результат запоминается, а неудачный запрос повторяется позже.
-- Панель показывается после того, как отрисовала первый кадр скрыто: только
-  тогда известна высота её содержимого.
-- Подключение и отключение монитора программа замечает сама и перечитывает
-  состояние, чтобы горячие клавиши действовали сразу после смены входа.
+- The interface thread never talks to a monitor. It changes its own idea of
+  the state at once and sends the writes to the DDC thread, which reports back
+  with events.
+- The DDC thread merges pending writes per monitor and code, and writes before
+  it reads, so that what it reports already includes them.
+- A monitor's capabilities take about two seconds to ask for, and the request
+  sometimes fails. The answer is kept, and a failed request is repeated later.
+- The panel is shown after it has drawn a first frame unseen: only then is the
+  height of its content known.
+- mondeck notices monitors coming and going and reads the state again, so that
+  hotkeys work right after an input switch.
 
-Интерфейс рисуется программно, без видеокарты: программа постоянно сидит в
-трее и не должна будить дискретную графику ноутбука.
+The interface is drawn in software, without the graphics card: the program
+sits in the notification area all day and should not wake a laptop's discrete
+graphics.
 
-Библиотеки производителей видеокарт загружаются только из системного каталога:
-программа может работать с правами администратора, и подложенный рядом файл с
-тем же именем не должен получить эти права.
+Libraries of the graphics card makers are loaded from the system directory
+only, and programs of Windows are started by their full path: mondeck may run
+with administrator rights, and a file of the same name planted somewhere else
+must not get them.
 
-Slint используется по бесплатной лицензии. Если программа когда-нибудь будет
-распространяться, понадобится указать его в «О программе» или перейти на GPLv3.
-
-## Разработка
+## Development
 
 ```powershell
 cargo test --workspace
@@ -247,11 +305,30 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 ```
 
-Тесты не требуют монитора: движок проверяется на имитации из
-`mondeck_core::mock`. Тест `snapshot` рисует панель без экрана и сохраняет
-картинки в `target\tmp\flyout-*.png`. CI прикладывает их к каждому запуску.
+The tests need no monitor: the engine is tested against the simulated one in
+`mondeck_core::mock`. The `snapshot` test draws the panel without a screen and
+saves the pictures to `target\tmp\flyout-*.png`; CI keeps them with every run.
 
-Подробный журнал программы: переменная окружения `MONDECK_DEBUG`, файл
+For a detailed log, set the environment variable `MONDECK_DEBUG`; the log is
 `%LOCALAPPDATA%\mondeck\mondeck.log`.
 
-Релиз: тег `vX.Y.Z` запускает сборку и публикует архив с двумя программами.
+The installer is built with [WiX Toolset](https://wixtoolset.org) 3.14 from
+`installer\mondeck.wxs`:
+
+```powershell
+winget install WiXToolset.WiXToolset
+.\scripts\build-installer.ps1
+```
+
+CI builds it on every push, then installs, updates and removes it on the
+runner and checks what each step leaves behind (`installer\test.ps1`). A tag
+`vX.Y.Z`, matching the version in `Cargo.toml`, publishes a release with the
+installer and the zip file.
+
+## License
+
+mondeck is released under the [MIT License](LICENSE).
+
+The interface is made with [Slint](https://slint.dev), used under the Slint
+Royalty-free Desktop, Mobile, and Web Applications License. That license covers
+Slint as part of this application; Slint itself is not under the MIT License.
