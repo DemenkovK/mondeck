@@ -174,7 +174,7 @@ Fields of a control:
 |---|---|
 | `id`, `name` | As for an input. |
 | `code` | VCP code of the switch. |
-| `options` | The positions of the switch, each with an `id`, a `name` and the `value` to write. |
+| `options` | The positions of the switch, each with an `id`, a `name` and the `value` to write. An option may also name a `resolution`, such as `"2560x1600"`: the size this computer's picture gets when the option is chosen, if Windows offers it. That is for options that change how much of the screen the computer has. |
 | `toggle` | For a feature that only flips, whatever is written to it: the value to write for a flip. The `value` of each of the two options is then what the code reads back in that position, and mondeck writes only when the monitor is in the other one. |
 | `source` | As for an input. |
 
@@ -273,10 +273,16 @@ Found on an LG 38WR85QC. Other LG monitors are reported to behave alike.
   menu. Set it there once; the monitor keeps it. No command for it is known.
 - In this mode the monitor describes itself to each computer as a narrower
   screen. Over HDMI it announces the change, and Windows switches to a
-  resolution that fits. Over USB-C it does not, and Windows keeps the old one
-  until the cable is plugged in again: the picture keeps its shape in its
-  part, with unused space above and below. For two thirds, `2560x1600` fits
-  and can be set by hand.
+  resolution that fits. Over USB-C it does not, and nothing short of pulling
+  the cable made Intel's driver look again: asking Windows to enumerate the
+  modes, polling the outputs, turning the display or the monitor off and on,
+  and restarting the graphics driver were all tried.
+- mondeck therefore sets the resolution itself: each option of the built-in
+  control names the size of the main picture, and it is applied where Windows
+  offers it. Over USB-C Windows offers the whole screen and `2560x1600`, which
+  fits two thirds. For two halves, `1920x1600` has to be added once as a
+  custom resolution; until then the picture keeps its shape in its half, with
+  unused space above and below.
 - The command and its values come from the same ddcutil wiki page.
 
 The profile for this model is built in; there is nothing to configure.

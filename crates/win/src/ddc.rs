@@ -7,6 +7,7 @@ use mondeck_core::ddc::{DISPLAY_ADDRESS, Ddc, DdcError, set_vcp_message};
 use mondeck_core::edid::{DevicePath, Edid};
 use mondeck_core::engine::Backend;
 use mondeck_core::monitor::MonitorInfo;
+use mondeck_core::resolution::Resolution;
 use mondeck_core::vcp::VcpValue;
 use windows_sys::Win32::Devices::Display::{
     CapabilitiesRequestAndCapabilitiesReply, DestroyPhysicalMonitor, GetCapabilitiesStringLength,
@@ -25,6 +26,7 @@ use windows_sys::core::BOOL;
 use winreg::RegKey;
 use winreg::enums::HKEY_LOCAL_MACHINE;
 
+use crate::display_mode;
 use crate::i2c::Bus;
 use crate::util::{from_wide, last_error};
 
@@ -141,6 +143,11 @@ impl Ddc for WinDdc {
         self.bus()?.write(DISPLAY_ADDRESS, &message)?;
         std::thread::sleep(AFTER_WRITE);
         Ok(())
+    }
+
+    fn set_resolution(&mut self, resolution: Resolution) -> Result<bool, DdcError> {
+        display_mode::set_resolution(&self.output, resolution)
+            .map_err(|error| DdcError::new(error.to_string()))
     }
 }
 

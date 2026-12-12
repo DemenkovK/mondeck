@@ -70,14 +70,18 @@ options = [
 # menu, which the monitor keeps; no command for it is known.
 #
 # Over HDMI the monitor announces that it now describes a narrower screen,
-# and Windows changes the resolution. Over USB-C it does not announce it, so
-# the picture keeps its shape in its part, with unused space above and below.
+# and Windows changes the resolution. Over USB-C it does not announce it, and
+# no way was found to make the graphics driver look again short of pulling
+# the cable. Each option therefore names the size of the main picture, and
+# the program sets it where Windows offers it. Over USB-C that is the case
+# for the whole screen and for two thirds; half the width has to be added to
+# Windows as a custom resolution first.
 [[monitor.control]]
 id = "pbp"
 name = "PBP"
 code = 0xD7
 options = [
-    { id = "off", name = "Off", value = 1 },
-    { id = "half", name = "1:1", value = 5 },
-    { id = "wide", name = "2:1", value = 3 },
+    { id = "off", name = "Off", value = 1, resolution = "3840x1600" },
+    { id = "half", name = "1:1", value = 5, resolution = "1920x1600" },
+    { id = "wide", name = "2:1", value = 3, resolution = "2560x1600" },
 ]

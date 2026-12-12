@@ -8,6 +8,7 @@
 
 use std::str::FromStr;
 
+use crate::resolution::Resolution;
 use crate::state::{Level, MonitorState};
 use crate::vcp;
 
@@ -74,6 +75,9 @@ pub struct WriteRequest {
     /// features that flip on any write, where a second write would undo the
     /// first.
     pub unless: Option<u16>,
+    /// Give this computer's picture this size afterwards, if Windows offers
+    /// it; see [`crate::ddc::Ddc::set_resolution`].
+    pub resolution: Option<Resolution>,
 }
 
 impl FromStr for Action {
@@ -171,6 +175,7 @@ fn apply_to(monitor: &mut MonitorState, action: &Action, writes: &mut Vec<WriteR
             value,
             source,
             unless: None,
+            resolution: None,
         });
     };
 
@@ -282,6 +287,7 @@ fn apply_to(monitor: &mut MonitorState, action: &Action, writes: &mut Vec<WriteR
                 value,
                 source: choice.source,
                 unless,
+                resolution: choice.resolution,
             });
             if monitor.controls.len() <= control_index {
                 monitor.controls.resize(control_index + 1, None);
@@ -308,6 +314,7 @@ mod tests {
             code,
             value,
             source: None,
+            resolution: None,
         }
     }
 
@@ -350,6 +357,7 @@ mod tests {
             value,
             source: None,
             unless: None,
+            resolution: None,
         }
     }
 
@@ -569,7 +577,26 @@ mod tests {
                 value: 0x90,
                 source: Some(0x50),
                 unless: None,
+                resolution: None,
             }]
+        );
+    }
+
+    #[test]
+    fn option_with_a_resolution_asks_for_it_along_with_the_write() {
+        let mut monitors = [monitor("a")];
+        monitors[0].layout.controls[0].options[1].resolution = Some(Resolution::new(2560, 1600));
+        assert_eq!(
+            apply(&mut monitors, Target::All, &parse("control:usb:pc")),
+            [WriteRequest {
+                resolution: Some(Resolution::new(2560, 1600)),
+                ..write("a", 0xE7, 2)
+            }]
+        );
+        // The other option names none.
+        assert_eq!(
+            apply(&mut monitors, Target::All, &parse("control:usb:laptop")),
+            [write("a", 0xE7, 1)]
         );
     }
 

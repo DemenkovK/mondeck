@@ -4,6 +4,7 @@
 use crate::caps::Capabilities;
 use crate::config::Profile;
 use crate::monitor::MonitorInfo;
+use crate::resolution::Resolution;
 use crate::vcp;
 
 /// One selectable value of a VCP feature: an input, or an option of a custom
@@ -19,6 +20,9 @@ pub struct Choice {
     /// DDC source address the monitor wants for this command, when it is not
     /// the standard one.
     pub source: Option<u8>,
+    /// The size this computer's picture should have once the choice is made,
+    /// when the choice changes how much of the screen the computer gets.
+    pub resolution: Option<Resolution>,
 }
 
 /// A profile-defined group of choices, e.g. the USB upstream port of a KVM.
@@ -69,6 +73,7 @@ pub fn resolve(
                 code: input.code,
                 value: input.value,
                 source: input.source,
+                resolution: None,
             })
             .collect(),
         _ => capabilities
@@ -80,6 +85,7 @@ pub fn resolve(
                 code: vcp::INPUT_SOURCE,
                 value,
                 source: None,
+                resolution: None,
             })
             .collect(),
     };
@@ -113,6 +119,7 @@ pub fn resolve(
                             code: control.code,
                             value: option.value,
                             source: control.source,
+                            resolution: option.resolution,
                         })
                         .collect(),
                     toggle: control.toggle,
@@ -221,6 +228,7 @@ mod tests {
                     code: 0x60,
                     value: 0x10,
                     source: None,
+                    resolution: None,
                 },
                 Choice {
                     id: "pc".to_owned(),
@@ -228,6 +236,7 @@ mod tests {
                     code: 0xF4,
                     value: 0x90,
                     source: None,
+                    resolution: None,
                 },
             ]
         );
@@ -243,6 +252,7 @@ mod tests {
                         code: 0xE7,
                         value: 1,
                         source: None,
+                        resolution: None,
                     },
                     Choice {
                         id: "b".to_owned(),
@@ -250,6 +260,7 @@ mod tests {
                         code: 0xE7,
                         value: 2,
                         source: None,
+                        resolution: None,
                     },
                 ],
                 toggle: None,

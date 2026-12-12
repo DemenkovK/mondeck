@@ -75,6 +75,10 @@
 ## To find them, run `mondeckctl watch --all` and change the setting in the
 ## monitor's own menu.
 ##
+## An option may also name a `resolution`, such as "2560x1600": the size the
+## picture of this computer gets when the option is chosen, if Windows offers
+## it. That is for options that change how much of the screen it has.
+##
 ## Some features only flip, whatever is written to them. For those, `toggle`
 ## is the value to write, and the `value` of each option is what the code
 ## reads back while that option is active. The USB port of the LG is one:

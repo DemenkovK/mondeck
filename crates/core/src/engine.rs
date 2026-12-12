@@ -203,8 +203,30 @@ impl<B: Backend> Engine<B> {
         };
         if result.is_ok() {
             self.remember_write(request);
+            self.fit_picture(request);
         }
         result
+    }
+
+    /// Gives the computer's picture the size that goes with a write, where
+    /// the write names one. Whether that works is up to Windows and does not
+    /// decide whether the write counts as done.
+    fn fit_picture(&mut self, request: &WriteRequest) {
+        let Some(resolution) = request.resolution else {
+            return;
+        };
+        let Some(session) = self
+            .sessions
+            .iter_mut()
+            .find(|session| session.info.key == request.key)
+        else {
+            return;
+        };
+        match session.device.set_resolution(resolution) {
+            Ok(true) => log::info!("resolution is {resolution}"),
+            Ok(false) => log::info!("resolution {resolution} is not offered; left as it is"),
+            Err(error) => log::warn!("cannot change the resolution to {resolution}: {error}"),
+        }
     }
 
     /// Brings the remembered state in line with a write that went through.
@@ -335,6 +357,7 @@ mod tests {
             value,
             source: None,
             unless: None,
+            resolution: None,
         }
     }
 
@@ -584,6 +607,7 @@ mod tests {
             value: 0x90,
             source: Some(0x50),
             unless: None,
+            resolution: None,
         };
         engine.write(&request).expect("write succeeds");
         assert_eq!(handles[0].monitor().alt_writes, [(0x50, 0xF4, 0x90)]);
@@ -603,6 +627,7 @@ mod tests {
             value: 0x90,
             source: Some(0x50),
             unless: None,
+            resolution: None,
         };
         let error = engine.write(&request).expect_err("refused");
         assert_eq!(error.kind, DdcErrorKind::NeedsElevation);
@@ -705,6 +730,38 @@ mod tests {
         assert_eq!(states[0].brightness.map(|level| level.value), Some(80));
         assert_eq!(states[0].muted, Some(true));
         assert_eq!(states[0].controls[0], Some(1), "USB-B, as written");
+    }
+
+    #[test]
+    fn picture_gets_the_size_that_goes_with_the_part_of_the_screen() {
+        use crate::resolution::Resolution;
+        let mut monitor = lg_with_usb_switch().with_value(0xD7, 1, 255);
+        // What Windows offers over USB-C, where the monitor does not announce
+        // its narrower self: the full width, and two thirds of it.
+        monitor.offered = vec![Resolution::new(3840, 1600), Resolution::new(2560, 1600)];
+        let (mut engine, handles) = engine_with(vec![("lg", "GSM77D4", monitor)]);
+        let mut states = engine.refresh();
+        let mut choose = |option: &str| {
+            let action = format!("control:pbp:{option}")
+                .parse()
+                .expect("valid action");
+            for request in action::apply(&mut states, Target::All, &action) {
+                engine.write(&request).expect("write succeeds");
+            }
+        };
+
+        choose("wide");
+        // Half the width is not on offer: the split is made all the same.
+        choose("half");
+        choose("off");
+        assert_eq!(
+            handles[0].monitor().writes,
+            [(0xD7, 3), (0xD7, 5), (0xD7, 1)]
+        );
+        assert_eq!(
+            handles[0].monitor().resolutions,
+            [Resolution::new(2560, 1600), Resolution::new(3840, 1600)]
+        );
     }
 
     #[test]

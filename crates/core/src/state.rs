@@ -436,6 +436,7 @@ mod tests {
             code,
             value,
             source: None,
+            resolution: None,
         };
         let layout = MonitorLayout {
             name: "test".to_owned(),

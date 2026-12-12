@@ -178,6 +178,7 @@ mod tests {
             value,
             source: None,
             unless: None,
+            resolution: None,
         })
     }
 

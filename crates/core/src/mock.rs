@@ -7,6 +7,7 @@ use std::rc::Rc;
 use crate::ddc::{Ddc, DdcError};
 use crate::engine::Backend;
 use crate::monitor::MonitorInfo;
+use crate::resolution::Resolution;
 use crate::vcp::VcpValue;
 
 /// The simulated hardware behind a [`MockDdc`].
@@ -33,6 +34,10 @@ pub struct MockMonitor {
     pub alt_writes: Vec<(u8, u8, u16)>,
     /// What a write from another source address fails with, if set.
     pub alt_error: Option<DdcError>,
+    /// The picture sizes the computer is offered for this monitor.
+    pub offered: Vec<Resolution>,
+    /// The sizes the picture was given, in order.
+    pub resolutions: Vec<Resolution>,
 }
 
 impl MockMonitor {
@@ -134,6 +139,15 @@ impl Ddc for MockDdc {
         monitor.check(code)?;
         monitor.alt_writes.push((source, code, value));
         Ok(())
+    }
+
+    fn set_resolution(&mut self, resolution: Resolution) -> Result<bool, DdcError> {
+        let mut monitor = self.monitor();
+        let offered = monitor.offered.contains(&resolution);
+        if offered {
+            monitor.resolutions.push(resolution);
+        }
+        Ok(offered)
     }
 }
 

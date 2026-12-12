@@ -9,6 +9,7 @@
 pub mod autostart;
 pub mod clock;
 pub mod ddc;
+pub mod display_mode;
 pub mod elevation;
 pub mod hotkeys;
 pub mod i2c;

@@ -106,6 +106,7 @@ fn choice(label: &str) -> Choice {
         code: 0x60,
         value: 0,
         source: None,
+        resolution: None,
     }
 }
 

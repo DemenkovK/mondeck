@@ -117,6 +117,7 @@ mod tests {
             code: 0x60,
             value: 0,
             source: None,
+            resolution: None,
         }
     }
 

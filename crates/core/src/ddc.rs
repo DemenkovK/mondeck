@@ -1,5 +1,6 @@
 //! The DDC/CI transport abstraction.
 
+use crate::resolution::Resolution;
 use std::time::Duration;
 
 use crate::vcp::VcpValue;
@@ -67,6 +68,18 @@ pub trait Ddc {
             DdcErrorKind::Unsupported,
             format!("this connection cannot send from source address 0x{source:02X}"),
         ))
+    }
+
+    /// Changes the size of the picture this computer sends to the monitor.
+    /// Not a DDC command, but it goes with some: a monitor that shows two
+    /// computers side by side wants a narrower picture from each, and does
+    /// not always get the computer to notice.
+    ///
+    /// Returns false, and changes nothing, when the computer is not offered
+    /// that size for this monitor at the moment.
+    fn set_resolution(&mut self, resolution: Resolution) -> Result<bool, DdcError> {
+        let _ = resolution;
+        Ok(false)
     }
 }
 

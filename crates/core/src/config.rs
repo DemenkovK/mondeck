@@ -8,6 +8,7 @@ use serde::Deserialize;
 use crate::action::Action;
 use crate::hotkey::Hotkey;
 use crate::monitor::MonitorInfo;
+use crate::resolution::Resolution;
 use crate::vcp;
 
 /// Commented template written when no configuration file exists yet.
@@ -136,6 +137,11 @@ pub struct OptionDef {
     #[serde(default)]
     pub name: Option<String>,
     pub value: u16,
+    /// The size this computer's picture should have while the option is
+    /// active, such as `"2560x1600"`: for options that change how much of
+    /// the screen the computer gets. Applied when Windows offers that size.
+    #[serde(default)]
+    pub resolution: Option<Resolution>,
 }
 
 impl Config {
@@ -507,6 +513,25 @@ mod tests {
     }
 
     #[test]
+    fn option_can_name_the_resolution_that_goes_with_it() {
+        let control = |resolution: &str| {
+            format!(
+                "[[monitor]]\nmatch = [\"*\"]\n[[monitor.control]]\nid = \"pbp\"\ncode = 0xD7\noptions = [{{ id = \"wide\", value = 3{resolution} }}]\n"
+            )
+        };
+        let option = |text: &str| {
+            Config::parse(text).expect("valid configuration").monitors[0].controls[0].options[0]
+                .clone()
+        };
+        assert_eq!(option(&control("")).resolution, None);
+        assert_eq!(
+            option(&control(", resolution = \"2560x1600\"")).resolution,
+            Some(Resolution::new(2560, 1600))
+        );
+        assert!(error(&control(", resolution = \"wide\"")).contains("2560x1600"));
+    }
+
+    #[test]
     fn source_address_and_own_hardware_id_are_read() {
         let config = Config::parse(
             r#"
@@ -579,6 +604,18 @@ mod tests {
                 .map(|option| (option.id.as_str(), option.value))
                 .collect();
             assert_eq!(options, [("off", 1), ("half", 5), ("wide", 3)]);
+            // Each part of the screen has a size of its own.
+            let sizes: Vec<String> = pbp
+                .options
+                .iter()
+                .map(|option| {
+                    option
+                        .resolution
+                        .map(|size| size.to_string())
+                        .unwrap_or_default()
+                })
+                .collect();
+            assert_eq!(sizes, ["3840x1600", "1920x1600", "2560x1600"]);
         }
     }
 

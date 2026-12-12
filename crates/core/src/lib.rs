@@ -18,6 +18,7 @@ pub mod layout;
 pub mod mock;
 pub mod monitor;
 pub mod queue;
+pub mod resolution;
 pub mod state;
 pub mod vcp;
 pub mod worker;
