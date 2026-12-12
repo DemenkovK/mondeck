@@ -271,18 +271,26 @@ Found on an LG 38WR85QC. Other LG monitors are reported to behave alike.
   back the value that is set. This monitor ignored `2` and `4`.
 - Which input fills the second part is a setting of its own in the monitor's
   menu. Set it there once; the monitor keeps it. No command for it is known.
-- In this mode the monitor describes itself to each computer as a narrower
-  screen. Over HDMI it announces the change, and Windows switches to a
-  resolution that fits. Over USB-C it does not, and nothing short of pulling
-  the cable made Intel's driver look again: asking Windows to enumerate the
-  modes, polling the outputs, turning the display or the monitor off and on,
-  and restarting the graphics driver were all tried.
+- In each mode the monitor describes itself differently to the computers.
+  For two halves it asks for `1920x1600`. For two thirds it keeps asking for
+  the whole `3840x1600` and fits that picture into its part itself, with
+  unused space above and below; there is nothing a computer can do about
+  that.
+- Over HDMI the monitor announces the change, and Windows switches by itself.
+  Over USB-C it does not, and nothing short of pulling the cable made Intel's
+  driver look again: asking Windows to enumerate the modes, polling the
+  outputs, turning the display or the monitor off and on, flipping the USB
+  port and restarting the graphics driver were all tried. A smaller
+  resolution chosen in Windows does not help either: the graphics card
+  scales it into the old signal.
 - mondeck therefore sets the resolution itself: each option of the built-in
-  control names the size of the main picture, and it is applied where Windows
-  offers it. Over USB-C Windows offers the whole screen and `2560x1600`, which
-  fits two thirds. For two halves, `1920x1600` has to be added once as a
-  custom resolution; until then the picture keeps its shape in its half, with
-  unused space above and below.
+  control names the size of the picture, and it is applied where Windows
+  offers it. For two halves over USB-C, Windows has to learn the monitor's
+  timing first, once, as a custom resolution: `1920x1600` at 59.95 Hz, pixel
+  clock 205.25 MHz, horizontal front porch 48, sync 32, blanking 160,
+  vertical front porch 3, sync 10, blanking 46, sync polarity positive
+  horizontal and negative vertical. Until then the picture keeps its shape
+  in its half, with unused space above and below.
 - The command and its values come from the same ddcutil wiki page.
 
 The profile for this model is built in; there is nothing to configure.

@@ -736,9 +736,8 @@ mod tests {
     fn picture_gets_the_size_that_goes_with_the_part_of_the_screen() {
         use crate::resolution::Resolution;
         let mut monitor = lg_with_usb_switch().with_value(0xD7, 1, 255);
-        // What Windows offers over USB-C, where the monitor does not announce
-        // its narrower self: the full width, and two thirds of it.
-        monitor.offered = vec![Resolution::new(3840, 1600), Resolution::new(2560, 1600)];
+        // What Windows offers once the size for half the screen was added.
+        monitor.offered = vec![Resolution::new(3840, 1600), Resolution::new(1920, 1600)];
         let (mut engine, handles) = engine_with(vec![("lg", "GSM77D4", monitor)]);
         let mut states = engine.refresh();
         let mut choose = |option: &str| {
@@ -750,18 +749,30 @@ mod tests {
             }
         };
 
-        choose("wide");
-        // Half the width is not on offer: the split is made all the same.
         choose("half");
+        // For two thirds the monitor wants the whole picture again.
+        choose("wide");
         choose("off");
         assert_eq!(
             handles[0].monitor().writes,
-            [(0xD7, 3), (0xD7, 5), (0xD7, 1)]
+            [(0xD7, 5), (0xD7, 3), (0xD7, 1)]
         );
         assert_eq!(
             handles[0].monitor().resolutions,
-            [Resolution::new(2560, 1600), Resolution::new(3840, 1600)]
+            [
+                Resolution::new(1920, 1600),
+                Resolution::new(3840, 1600),
+                Resolution::new(3840, 1600)
+            ]
         );
+
+        // Without that size on offer the split is made all the same, and the
+        // picture stays as it is.
+        handles[0].monitor().offered = vec![Resolution::new(3840, 1600)];
+        handles[0].monitor().resolutions.clear();
+        choose("half");
+        assert_eq!(handles[0].monitor().writes.last(), Some(&(0xD7, 5)));
+        assert!(handles[0].monitor().resolutions.is_empty());
     }
 
     #[test]

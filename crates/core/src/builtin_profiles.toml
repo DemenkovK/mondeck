@@ -69,13 +69,17 @@ options = [
 # Which input fills the second part is a setting of its own in the monitor's
 # menu, which the monitor keeps; no command for it is known.
 #
-# Over HDMI the monitor announces that it now describes a narrower screen,
-# and Windows changes the resolution. Over USB-C it does not announce it, and
-# no way was found to make the graphics driver look again short of pulling
-# the cable. Each option therefore names the size of the main picture, and
-# the program sets it where Windows offers it. Over USB-C that is the case
-# for the whole screen and for two thirds; half the width has to be added to
-# Windows as a custom resolution first.
+# In each mode the monitor describes itself differently to the computer. For
+# two halves it asks for 1920x1600. For two thirds it keeps asking for the
+# whole 3840x1600 and fits that picture into its part itself, with unused
+# space above and below.
+#
+# Over HDMI the monitor announces the change, and Windows follows. Over USB-C
+# it does not, and no way was found to make the graphics driver look again
+# short of pulling the cable. Each option therefore names the size of the
+# picture, and the program sets it where Windows offers it. Over USB-C,
+# 1920x1600 is not offered until it is added to Windows as a custom
+# resolution with the monitor's own timing; the README has the numbers.
 [[monitor.control]]
 id = "pbp"
 name = "PBP"
@@ -83,5 +87,5 @@ code = 0xD7
 options = [
     { id = "off", name = "Off", value = 1, resolution = "3840x1600" },
     { id = "half", name = "1:1", value = 5, resolution = "1920x1600" },
-    { id = "wide", name = "2:1", value = 3, resolution = "2560x1600" },
+    { id = "wide", name = "2:1", value = 3, resolution = "3840x1600" },
 ]

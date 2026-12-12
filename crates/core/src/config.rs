@@ -615,7 +615,7 @@ mod tests {
                         .unwrap_or_default()
                 })
                 .collect();
-            assert_eq!(sizes, ["3840x1600", "1920x1600", "2560x1600"]);
+            assert_eq!(sizes, ["3840x1600", "1920x1600", "3840x1600"]);
         }
     }
 
