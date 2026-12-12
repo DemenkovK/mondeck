@@ -70,6 +70,10 @@ pub struct WriteRequest {
     /// DDC source address to send from, when the monitor wants another one
     /// than the standard; see [`crate::ddc::Ddc::set_vcp_from`].
     pub source: Option<u8>,
+    /// Leave the monitor alone when the code already reads this value. For
+    /// features that flip on any write, where a second write would undo the
+    /// first.
+    pub unless: Option<u16>,
 }
 
 impl FromStr for Action {
@@ -166,6 +170,7 @@ fn apply_to(monitor: &mut MonitorState, action: &Action, writes: &mut Vec<WriteR
             code,
             value,
             source,
+            unless: None,
         });
     };
 
@@ -264,7 +269,20 @@ fn apply_to(monitor: &mut MonitorState, action: &Action, writes: &mut Vec<WriteR
                 return;
             };
             let choice = &definition.options[option_index];
-            write(choice.code, choice.value, choice.source);
+            let (value, unless) = match definition.toggle {
+                // Sent even when the state already shows this option: the
+                // state may be out of date, and whoever carries out the
+                // write looks at the monitor before flipping it.
+                Some(flip) => (flip, Some(choice.value)),
+                None => (choice.value, None),
+            };
+            writes.push(WriteRequest {
+                key: monitor.key.clone(),
+                code: choice.code,
+                value,
+                source: choice.source,
+                unless,
+            });
             if monitor.controls.len() <= control_index {
                 monitor.controls.resize(control_index + 1, None);
             }
@@ -306,6 +324,7 @@ mod tests {
                     id: "usb".to_owned(),
                     label: "USB".to_owned(),
                     options: vec![choice("laptop", 0xE7, 1), choice("pc", 0xE7, 2)],
+                    toggle: None,
                 }],
                 own_input: None,
             },
@@ -330,6 +349,7 @@ mod tests {
             code,
             value,
             source: None,
+            unless: None,
         }
     }
 
@@ -548,8 +568,36 @@ mod tests {
                 code: 0xF4,
                 value: 0x90,
                 source: Some(0x50),
+                unless: None,
             }]
         );
+    }
+
+    #[test]
+    fn option_of_a_flipping_control_asks_for_a_conditional_flip() {
+        let mut monitors = [monitor("a")];
+        monitors[0].layout.controls[0].toggle = Some(3);
+        let flip_unless = |unless: u16| WriteRequest {
+            unless: Some(unless),
+            ..write("a", 0xE7, 3)
+        };
+
+        assert_eq!(
+            apply(&mut monitors, Target::All, &parse("control:usb:pc")),
+            [flip_unless(2)]
+        );
+        assert_eq!(monitors[0].controls, [Some(1)]);
+        // Asked again although the state says it is there already: only the
+        // monitor knows for sure.
+        assert_eq!(
+            apply(&mut monitors, Target::All, &parse("control:usb:pc")),
+            [flip_unless(2)]
+        );
+        assert_eq!(
+            apply(&mut monitors, Target::All, &parse("control:usb:laptop")),
+            [flip_unless(1)]
+        );
+        assert_eq!(monitors[0].controls, [Some(0)]);
     }
 
     #[test]

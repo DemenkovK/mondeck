@@ -14,6 +14,7 @@ use crate::ddc::{Ddc, DdcError, RetryPolicy, retry};
 use crate::layout::{self, MonitorLayout};
 use crate::monitor::MonitorInfo;
 use crate::state::{self, MonitorState, Probe};
+use crate::vcp;
 
 /// Source of monitors: the operating system, or a mock in tests.
 pub trait Backend {
@@ -185,33 +186,94 @@ impl<B: Backend> Engine<B> {
     /// Carries out one write. A failure may only mean that the device went
     /// stale after a display change, so the monitor is looked up again and
     /// the write repeated once before the error is reported.
-    pub fn write(&mut self, request: &WriteRequest) -> Result<(), DdcError> {
-        let Err(error) = self.write_once(request) else {
-            return Ok(());
+    ///
+    /// Returns whether a command was sent. A conditional write sends none
+    /// when the monitor is already where it should be.
+    pub fn write(&mut self, request: &WriteRequest) -> Result<bool, DdcError> {
+        let result = match self.write_once(request) {
+            Err(error) if !error.is_final() => {
+                log::info!(
+                    "write of 0x{:02X} failed ({error}); looking for the monitor again",
+                    request.code
+                );
+                self.rescan();
+                self.write_once(request)
+            }
+            result => result,
         };
-        if error.is_final() {
-            return Err(error);
+        if result.is_ok() {
+            self.remember_write(request);
         }
-        log::info!(
-            "write of 0x{:02X} failed ({error}); looking for the monitor again",
-            request.code
-        );
-        self.rescan();
-        self.write_once(request)
+        result
     }
 
-    fn write_once(&mut self, request: &WriteRequest) -> Result<(), DdcError> {
+    /// Brings the remembered state in line with a write that went through.
+    /// That state stands in for values a monitor fails to answer for, and
+    /// without this a failed read would bring back what was there before the
+    /// write. Monitors are slow to answer right after some changes, a switch
+    /// of the USB port among them.
+    fn remember_write(&mut self, request: &WriteRequest) {
+        let Some(state) = self.last_states.get_mut(&request.key) else {
+            return;
+        };
+        // A conditional write leaves the monitor at the value it was
+        // conditional on, whether it had to be sent or not.
+        let reached = request.unless.unwrap_or(request.value);
+        let matches = |choice: &layout::Choice| {
+            choice.code == request.code
+                && choice.source == request.source
+                && choice.value == reached
+        };
+
+        if request.source.is_none() && request.unless.is_none() {
+            match request.code {
+                vcp::BRIGHTNESS => {
+                    if let Some(level) = &mut state.brightness {
+                        level.value = reached.min(level.max);
+                    }
+                }
+                vcp::VOLUME => {
+                    if let Some(level) = &mut state.volume {
+                        level.value = reached.min(level.max);
+                    }
+                }
+                vcp::MUTE if state.layout.mute => state.muted = Some(reached == vcp::MUTE_ON),
+                _ => {}
+            }
+        }
+        if let Some(input) = state.layout.inputs.iter().position(matches) {
+            state.input = Some(input);
+        }
+        for (control, selected) in state.layout.controls.iter().zip(&mut state.controls) {
+            if let Some(option) = control.options.iter().position(matches) {
+                *selected = Some(option);
+            }
+        }
+    }
+
+    fn write_once(&mut self, request: &WriteRequest) -> Result<bool, DdcError> {
         let policy = self.policy;
         let session = self
             .sessions
             .iter_mut()
             .find(|session| session.info.key == request.key)
             .ok_or_else(|| DdcError::new("monitor is not connected"))?;
-        retry(policy, || match request.source {
-            Some(source) => session
-                .device
-                .set_vcp_from(source, request.code, request.value),
-            None => session.device.set_vcp(request.code, request.value),
+        retry(policy, || {
+            // Checked before every attempt: a write that was reported as
+            // failed may have reached the monitor all the same, and a flip
+            // must not be sent twice.
+            if let Some(reached) = request.unless
+                && session.device.get_vcp(request.code)?.reads_as(reached)
+            {
+                return Ok(false);
+            }
+            match request.source {
+                Some(source) => session
+                    .device
+                    .set_vcp_from(source, request.code, request.value),
+                None => session.device.set_vcp(request.code, request.value),
+            }
+            .map(|()| true)
         })
     }
 
@@ -272,6 +334,7 @@ mod tests {
             code,
             value,
             source: None,
+            unless: None,
         }
     }
 
@@ -520,6 +583,7 @@ mod tests {
             code: 0xF4,
             value: 0x90,
             source: Some(0x50),
+            unless: None,
         };
         engine.write(&request).expect("write succeeds");
         assert_eq!(handles[0].monitor().alt_writes, [(0x50, 0xF4, 0x90)]);
@@ -538,6 +602,7 @@ mod tests {
             code: 0xF4,
             value: 0x90,
             source: Some(0x50),
+            unless: None,
         };
         let error = engine.write(&request).expect_err("refused");
         assert_eq!(error.kind, DdcErrorKind::NeedsElevation);
@@ -565,5 +630,108 @@ mod tests {
             engine.write(&request).expect("write succeeds");
         }
         assert_eq!(handles[0].monitor().alt_writes, [(0x50, 0xF4, 0x90)]);
+    }
+
+    /// The USB upstream switch of the LG: it flips on any write and reads 1
+    /// on USB-C, 0 on USB-B.
+    fn lg_with_usb_switch() -> MockMonitor {
+        lg().with_flip(0x55, 1, 0)
+    }
+
+    fn flip_unless(reached: u16) -> WriteRequest {
+        WriteRequest {
+            unless: Some(reached),
+            ..write("lg", 0x55, 3)
+        }
+    }
+
+    #[test]
+    fn conditional_flip_is_sent_only_when_the_monitor_is_elsewhere() {
+        let (mut engine, handles) = engine_with(vec![("lg", "TST1234", lg_with_usb_switch())]);
+
+        assert_eq!(engine.write(&flip_unless(1)), Ok(false), "already there");
+        assert!(handles[0].monitor().writes.is_empty());
+
+        assert_eq!(engine.write(&flip_unless(0)), Ok(true), "flipped");
+        assert_eq!(handles[0].monitor().writes, [(0x55, 3)]);
+        assert_eq!(handles[0].monitor().values[&0x55].current, 0);
+
+        // Asking for the same again must not flip it back.
+        assert_eq!(engine.write(&flip_unless(0)), Ok(false), "already there");
+        assert_eq!(handles[0].monitor().writes, [(0x55, 3)]);
+        // An ordinary write is always sent.
+        assert_eq!(engine.write(&write("lg", 0x10, 35)), Ok(true));
+    }
+
+    #[test]
+    fn conditional_flip_is_not_sent_blindly() {
+        let (mut engine, handles) = engine_with(vec![("lg", "TST1234", lg_with_usb_switch())]);
+        // More failures than attempts, also after the monitor is looked up
+        // again: the state stays unknown.
+        handles[0].monitor().failures.insert(0x55, 100);
+        engine
+            .write(&flip_unless(0))
+            .expect_err("the state cannot be read");
+        assert!(handles[0].monitor().writes.is_empty());
+    }
+
+    #[test]
+    fn conditional_flip_survives_a_failed_read() {
+        let (mut engine, handles) = engine_with(vec![("lg", "TST1234", lg_with_usb_switch())]);
+        handles[0].monitor().failures.insert(0x55, 2);
+        engine
+            .write(&flip_unless(0))
+            .expect("third attempt succeeds");
+        assert_eq!(handles[0].monitor().writes, [(0x55, 3)]);
+    }
+
+    #[test]
+    fn written_values_outlive_a_monitor_that_stops_answering() {
+        let (mut engine, handles) = engine_with(vec![("lg", "GSM77D4", lg_with_usb_switch())]);
+        let mut states = engine.refresh();
+        assert_eq!(states[0].brightness.map(|level| level.value), Some(35));
+        assert_eq!(states[0].controls, [Some(0)]);
+
+        for action in ["brightness:80", "mute:on", "control:usb:usbb"] {
+            let action = action.parse().expect("valid action");
+            for request in action::apply(&mut states, Target::All, &action) {
+                engine.write(&request).expect("write succeeds");
+            }
+        }
+        // Busy with switching its USB port, the monitor answers nothing.
+        handles[0].monitor().dead = true;
+        let states = engine.refresh();
+        assert!(!states[0].online);
+        assert_eq!(states[0].brightness.map(|level| level.value), Some(80));
+        assert_eq!(states[0].muted, Some(true));
+        assert_eq!(states[0].controls, [Some(1)], "USB-B, as written");
+    }
+
+    #[test]
+    fn builtin_profile_switches_the_usb_port_of_the_lg() {
+        let (mut engine, handles) = engine_with(vec![("lg", "GSM77D4", lg_with_usb_switch())]);
+        let mut states = engine.refresh();
+        let usb = &states[0].layout.controls[0];
+        assert_eq!(
+            states[0].controls[0].map(|index| usb.options[index].id.as_str()),
+            Some("usbc")
+        );
+
+        let to_usb_b = "control:usb:usbb".parse().expect("valid action");
+        for request in action::apply(&mut states, Target::All, &to_usb_b) {
+            engine.write(&request).expect("write succeeds");
+        }
+        // Chosen twice, flipped once.
+        for request in action::apply(&mut states, Target::All, &to_usb_b) {
+            engine.write(&request).expect("write succeeds");
+        }
+        assert_eq!(handles[0].monitor().writes, [(0x55, 3)]);
+
+        let states = engine.refresh();
+        let usb = &states[0].layout.controls[0];
+        assert_eq!(
+            states[0].controls[0].map(|index| usb.options[index].id.as_str()),
+            Some("usbb")
+        );
     }
 }

@@ -2,7 +2,9 @@
 
 use std::ptr::null;
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, HANDLE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE,
+};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 
 use crate::util::{last_error, wide};
@@ -20,6 +22,11 @@ impl SingleInstance {
         // security attributes are requested with a null pointer.
         let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
         let error = last_error();
+        if handle.is_null() && error == ERROR_ACCESS_DENIED {
+            // The name is held by a process that runs with administrator
+            // rights, whose mutex this one is not allowed to open.
+            return None;
+        }
         if handle.is_null() {
             // Without a mutex there is nothing to guard with; running twice
             // is better than not running at all.

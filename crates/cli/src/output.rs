@@ -218,6 +218,7 @@ mod tests {
                     id: "usb".to_owned(),
                     label: "USB".to_owned(),
                     options: vec![choice("c", "USB-C"), choice("b", "USB-B")],
+                    toggle: None,
                 }],
                 own_input: None,
             },

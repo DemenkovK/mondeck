@@ -3,6 +3,7 @@
 use mondeck_core::state::{Level, MonitorState};
 use slint::{Model, ModelRc, SharedString, VecModel};
 
+use crate::i18n::{Texts, fill};
 use crate::ui::{ControlData, MonitorData};
 
 /// Longest tooltip the notification area shows.
@@ -77,20 +78,20 @@ pub fn update_values(data: &mut MonitorData, state: &MonitorState) {
 }
 
 /// Tooltip of the notification icon: the levels of every monitor.
-pub fn hint(states: &[MonitorState]) -> String {
+pub fn hint(states: &[MonitorState], texts: &Texts) -> String {
     let mut text = String::from("mondeck");
     for state in states {
         let mut values = Vec::new();
         if let Some(brightness) = state.brightness {
-            values.push(format!("яркость {}", brightness.value));
+            values.push(fill(texts.hint_brightness, brightness.value));
         }
         if let Some(volume) = state.volume {
             let muted = if state.muted == Some(true) {
-                " (без звука)"
+                texts.hint_muted
             } else {
                 ""
             };
-            values.push(format!("громкость {}{muted}", volume.value));
+            values.push(fill(texts.hint_volume, volume.value) + muted);
         }
         text.push_str(&format!("\n{}", state.layout.name));
         if !values.is_empty() {
@@ -106,6 +107,7 @@ pub fn hint(states: &[MonitorState]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::Language;
     use mondeck_core::layout::{Choice, Control, MonitorLayout};
 
     fn choice(label: &str) -> Choice {
@@ -130,7 +132,8 @@ mod tests {
                 controls: vec![Control {
                     id: "usb".to_owned(),
                     label: "USB".to_owned(),
-                    options: vec![choice("Ноутбук"), choice("ПК")],
+                    options: vec![choice("Laptop"), choice("PC")],
+                    toggle: None,
                 }],
                 own_input: None,
             },
@@ -163,7 +166,7 @@ mod tests {
 
         let control = data.controls.row_data(0).expect("one control");
         assert_eq!(control.label, "USB");
-        assert_eq!(strings(&control.options), ["Ноутбук", "ПК"]);
+        assert_eq!(strings(&control.options), ["Laptop", "PC"]);
         assert_eq!(control.current, 0);
     }
 
@@ -218,17 +221,22 @@ mod tests {
         });
         let mut first = state();
         first.muted = Some(true);
+        let states = [first, second];
         assert_eq!(
-            hint(&[first, second]),
+            hint(&states, Language::English.texts()),
+            "mondeck\nLG: brightness 35, volume 25 (muted)\nDell: brightness 70"
+        );
+        assert_eq!(
+            hint(&states, Language::Russian.texts()),
             "mondeck\nLG: яркость 35, громкость 25 (без звука)\nDell: яркость 70"
         );
-        assert_eq!(hint(&[]), "mondeck");
+        assert_eq!(hint(&[], Language::English.texts()), "mondeck");
     }
 
     #[test]
     fn hint_is_cut_to_what_the_shell_shows() {
         let states: Vec<MonitorState> = (0..10).map(|_| state()).collect();
-        let text = hint(&states);
+        let text = hint(&states, Language::English.texts());
         assert_eq!(text.chars().count(), HINT_LIMIT);
         assert!(text.ends_with('…'));
     }

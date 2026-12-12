@@ -1,52 +1,60 @@
-## mondeck: настройки.
+## mondeck configuration.
 ##
-## Строки с "##" — пояснения. Строки с "# " — примеры: уберите "# ", чтобы включить.
-## После правки: значок в трее → «Перечитать конфигурацию».
-## Проверить файл: mondeckctl config check
+## Lines that start with "##" explain. Lines that start with "# " are
+## examples: remove the "# " to switch one on.
+## After a change: mondeck icon, right click, "Reload configuration".
+## To check the file without the program: mondeckctl config check
 
-## --- Общие ---------------------------------------------------------------
+## --- General ---------------------------------------------------------------
 # [general]
-## На сколько сдвигается ползунок за одно деление колеса мыши.
+## How far a slider moves per notch of the mouse wheel.
 # wheel_step = 2
+## Language of the interface: "auto" follows the display language of Windows,
+## "en" and "ru" choose one.
+# language = "auto"
 
-## --- Горячие клавиши -------------------------------------------------------
-## Слева сочетание клавиш, справа действие.
+## --- Hotkeys ---------------------------------------------------------------
+## A key combination on the left, an action on the right.
 ##
-## Действия:
+## Actions:
 ##   brightness:40   brightness:+10   brightness:-10
 ##   volume:30       volume:+5        volume:-5
 ##   mute            mute:on          mute:off
-##   input:<id>               вход по id из профиля или из `mondeckctl list`
-##   control:<id>:<опция>     переключатель из профиля
-##   flyout                   показать или скрыть панель
+##   input:<id>               an input, by its id from the profile or from
+##                            `mondeckctl list`
+##   control:<id>:<option>    a switch from the profile
+##   flyout                   show or hide the panel
 ##
-## Клавиши: Ctrl, Alt, Shift, Win и одна из A–Z, 0–9, F1–F24, Up, Down, Left,
+## Keys: Ctrl, Alt, Shift, Win and one of A-Z, 0-9, F1-F24, Up, Down, Left,
 ## Right, Home, End, PageUp, PageDown, Insert, Delete, Space, Tab, Enter, Esc,
-## Plus, Minus, Num0–Num9.
+## Plus, Minus, Num0-Num9.
 # [hotkeys]
 # "Ctrl+Alt+Up" = "brightness:+10"
 # "Ctrl+Alt+Down" = "brightness:-10"
 # "Ctrl+Alt+1" = "input:usbc"
 # "Ctrl+Alt+2" = "input:hdmi1"
 
-## --- Профили мониторов -----------------------------------------------------
-## Без профиля список входов берётся из того, что сообщает сам монитор.
-## Профиль задаёт свои названия входов и добавляет переключатели (например, KVM).
-## Для LG 38WR85QC профиль встроен в программу; пример ниже повторяет его.
+## --- Monitor profiles ------------------------------------------------------
+## Without a profile, the inputs are the ones the monitor lists itself.
+## A profile gives the inputs names of your own, leaves out the ones that do
+## not exist, and adds switches such as a KVM.
+## The LG 38WR85QC has a profile built into the program; the example below
+## repeats part of it.
 ##
-## match — идентификаторы монитора из `mondeckctl list`. У одного монитора
-## свой идентификатор на каждом входе, поэтому перечислите все.
+## match: hardware ids of the monitor, from `mondeckctl list`. A monitor has a
+## different id on each of its inputs, so list all of them.
 # [[monitor]]
 # match = ["GSM77D2", "GSM77D3", "GSM77D4"]
 # name = "LG 38WR85QC"
 #
-## Поля входа:
-##   code     код VCP, которым вход включается; по умолчанию 0x60
-##   value    значение для этого входа
-##   source   адрес отправителя DDC, если монитору нужен не стандартный 0x51
-##            (LG: 0x50); такая команда идёт напрямую через драйвер видеокарты
-##   seen_as  идентификатор, под которым монитор виден с этого входа: по нему
-##            программа понимает, какой вход «свой»
+## Fields of an input:
+##   code     VCP code that selects the input; 0x60 unless given
+##   value    value for this input
+##   source   DDC source address, for a monitor that wants another one than
+##            the standard 0x51 (LG: 0x50); such a command goes directly
+##            through the graphics driver
+##   seen_as  hardware id under which the monitor appears on this input; it
+##            tells the program which input is this computer's own
 # [[monitor.input]]
 # id = "usbc"
 # name = "USB-C"
@@ -63,11 +71,16 @@
 # value = 0x90
 # seen_as = "GSM77D2"
 #
-## Переключатель: code — код VCP, value — значение каждой опции.
-## Числа ниже — только пример. Настоящие ищутся так: запустить
-## `mondeckctl watch` и переключить настройку в меню монитора.
+## A switch: `code` is its VCP code, and each option has the `value` to write.
+## To find them, run `mondeckctl watch --all` and change the setting in the
+## monitor's own menu.
+##
+## Some features only flip, whatever is written to them. For those, `toggle`
+## is the value to write, and the `value` of each option is what the code
+## reads back while that option is active. The USB port of the LG is one:
 # [[monitor.control]]
 # id = "usb"
 # name = "USB"
-# code = 0xE7
-# options = [{ id = "c", name = "USB-C", value = 1 }, { id = "b", name = "USB-B", value = 2 }]
+# code = 0x55
+# toggle = 3
+# options = [{ id = "usbc", name = "USB-C", value = 1 }, { id = "usbb", name = "USB-B", value = 0 }]

@@ -194,11 +194,9 @@ impl<D: Ddc + ?Sized> Reader<'_, D> {
     fn selected(&mut self, choices: &[Choice]) -> Option<usize> {
         choices.iter().position(|choice| {
             choice.source.is_none()
-                && self.get(choice.code).is_some_and(|reply| {
-                    // Monitors put noise in the high byte of single-byte values.
-                    reply.current == choice.value
-                        || (choice.value <= 0xFF && reply.low_byte() == choice.value)
-                })
+                && self
+                    .get(choice.code)
+                    .is_some_and(|reply| reply.reads_as(choice.value))
         })
     }
 }
@@ -446,11 +444,13 @@ mod tests {
                     id: "usb".to_owned(),
                     label: "USB".to_owned(),
                     options: vec![choice("c", 0xE7, 1), choice("b", 0xE7, 0xFF02)],
+                    toggle: None,
                 },
                 Control {
                     id: "mode".to_owned(),
                     label: "Mode".to_owned(),
                     options: vec![choice("a", 0xF5, 1), choice("b", 0xF5, 2)],
+                    toggle: None,
                 },
             ],
             ..MonitorLayout::default()

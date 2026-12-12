@@ -304,11 +304,14 @@ fn perform(engine: &mut WinEngine, monitor: Option<usize>, action: &str) -> Resu
         return Ok(());
     }
     for write in &writes {
-        engine.write(write)?;
-        println!(
-            "0x{:02X} = {} (0x{:04X})",
-            write.code, write.value, write.value
-        );
+        if engine.write(write)? {
+            println!(
+                "0x{:02X} = {} (0x{:04X})",
+                write.code, write.value, write.value
+            );
+        } else {
+            println!("0x{:02X}: the monitor is already there", write.code);
+        }
     }
     Ok(())
 }

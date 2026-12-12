@@ -12,7 +12,7 @@ use crate::action::WriteRequest;
 #[derive(Debug, Default)]
 pub struct WriteQueue {
     order: VecDeque<(String, u8)>,
-    values: HashMap<(String, u8), (u16, Option<u8>)>,
+    latest: HashMap<(String, u8), WriteRequest>,
 }
 
 impl WriteQueue {
@@ -21,11 +21,10 @@ impl WriteQueue {
     }
 
     /// Adds a write. A write that is already waiting for the same monitor and
-    /// code keeps its place in the queue and takes the new value.
+    /// code keeps its place in the queue and is replaced by the new one.
     pub fn push(&mut self, request: WriteRequest) {
-        let slot = (request.key, request.code);
-        let value = (request.value, request.source);
-        if self.values.insert(slot.clone(), value).is_none() {
+        let slot = (request.key.clone(), request.code);
+        if self.latest.insert(slot.clone(), request).is_none() {
             self.order.push_back(slot);
         }
     }
@@ -33,13 +32,7 @@ impl WriteQueue {
     /// Takes the oldest pending write.
     pub fn pop(&mut self) -> Option<WriteRequest> {
         let slot = self.order.pop_front()?;
-        let (value, source) = self.values.remove(&slot)?;
-        Some(WriteRequest {
-            key: slot.0,
-            code: slot.1,
-            value,
-            source,
-        })
+        self.latest.remove(&slot)
     }
 
     pub fn len(&self) -> usize {
@@ -61,6 +54,7 @@ mod tests {
             code,
             value,
             source: None,
+            unless: None,
         }
     }
 
@@ -97,6 +91,23 @@ mod tests {
         queue.push(write("a", 0x10, 9));
         assert_eq!(queue.pop(), Some(write("a", 0x10, 9)));
         assert_eq!(queue.pop(), Some(write("a", 0x62, 2)));
+    }
+
+    #[test]
+    fn replacement_carries_all_of_the_later_request() {
+        let mut queue = WriteQueue::new();
+        queue.push(WriteRequest {
+            unless: Some(0),
+            ..write("a", 0x55, 3)
+        });
+        let later = WriteRequest {
+            source: Some(0x50),
+            unless: Some(1),
+            ..write("a", 0x55, 3)
+        };
+        queue.push(later.clone());
+        assert_eq!(queue.pop(), Some(later));
+        assert_eq!(queue.pop(), None);
     }
 
     #[test]

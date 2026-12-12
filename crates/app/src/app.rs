@@ -6,8 +6,9 @@
 //! the moment the user acts, and sends the matching writes off. Reports from
 //! the DDC thread correct the copy afterwards.
 
-use std::cell::RefCell;
-use std::path::PathBuf;
+use std::cell::{Cell, RefCell};
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -21,16 +22,18 @@ use mondeck_win::hotkeys::HotkeyManager;
 use mondeck_win::instance::SingleInstance;
 use mondeck_win::screen::Screen;
 use mondeck_win::window::OwnerEvent;
-use mondeck_win::{autostart, process, screen, settings, shell, theme, window};
+use mondeck_win::{autostart, elevation, locale, process, screen, settings, shell, theme, window};
 use slint::winit_030::winit::event::WindowEvent;
 use slint::winit_030::winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, Model, VecModel};
 
+use crate::i18n::{Language, Texts, fill};
+use crate::startup::{self, Mode, RunOptions};
 use crate::ui::{Flyout, MonitorData, Theme, Tray};
 use crate::worker::Worker;
-use crate::{logger, model, placement};
+use crate::{logger, model, placement, ui};
 
 /// Gap between the flyout and the edges of the work area, in logical pixels.
 const MARGIN: f32 = 12.0;
@@ -66,8 +69,31 @@ const SETTLE_FRAMES: u32 = 6;
 /// within milliseconds; this is the guard against one that never comes.
 const SETTLE_TIMEOUT: Duration = Duration::from_millis(400);
 
-const STATUS_SEARCHING: &str = "Поиск мониторов…";
-const STATUS_NONE: &str = "Мониторы с DDC/CI не найдены";
+/// How long `--quit` waits for the running copy to be gone.
+const QUIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a start that handed over to the scheduled task waits for the
+/// copy that task starts, to pass on the request to show the flyout.
+const HANDOVER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// When to read the monitors again after a switch was thrown. A monitor
+/// answers nothing sensible for several seconds while it moves its USB port,
+/// for one; after that the reading shows whether the switch took.
+const CONFIRM_DELAY: Duration = Duration::from_secs(7);
+
+/// The copy that is to take this one's place once it has let go of
+/// everything, when "Run as administrator" was switched.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Successor {
+    /// Started by the scheduled task, with administrator rights.
+    Elevated,
+    /// Started by the shell, with the rights of the desktop.
+    Ordinary,
+}
+
+thread_local! {
+    static SUCCESSOR: Cell<Option<Successor>> = const { Cell::new(None) };
+}
 
 /// Slint builds the rows of the flyout while drawing a frame, so the height
 /// the content needs is only known after a frame. The flyout is therefore
@@ -83,6 +109,9 @@ enum Visibility {
 struct App {
     flyout: Flyout,
     tray: Tray,
+    texts: &'static Texts,
+    /// Path of this program, when Windows tells.
+    executable: Option<PathBuf>,
     rows: Rc<VecModel<MonitorData>>,
     /// What the interface assumes the monitors are set to.
     monitors: Vec<MonitorState>,
@@ -133,14 +162,94 @@ fn post(action: impl FnOnce(&mut App) + Send + 'static) {
     }
 }
 
-/// Starts the application, or with `--quit` asks the running one to exit.
+/// Does what the arguments ask for; see [`startup`]. Without arguments that
+/// is running in the notification area.
 pub fn run() -> ExitCode {
     process::load_libraries_from_system_only();
-    if std::env::args().any(|argument| argument == "--quit") {
-        window::request_close(OWNER_CLASS);
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    match startup::parse(&arguments) {
+        Ok(Mode::Run(options)) => run_application(options),
+        Ok(Mode::Quit) => {
+            if window::close_and_wait(OWNER_CLASS, QUIT_TIMEOUT) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Ok(Mode::Autostart(true)) => {
+            exit_code(std::env::current_exe().and_then(|executable| autostart::enable(&executable)))
+        }
+        Ok(Mode::Autostart(false)) => exit_code(autostart::disable()),
+        Ok(Mode::RemoveTask) => exit_code(elevation::unregister()),
+        Ok(Mode::Elevation { enable, user }) => change_elevation(enable, user.as_deref()),
+        // There is no console to complain on.
+        Err(_) => ExitCode::from(startup::EXIT_USAGE),
+    }
+}
+
+fn exit_code(result: io::Result<()>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+/// The part of switching "Run as administrator" that needs the rights: this
+/// program, started again with them, registers or removes the task.
+fn change_elevation(enable: bool, asked_by: Option<&str>) -> ExitCode {
+    logger::init(&settings::log_path());
+    // With an account of its own, the one who gave consent is not the one
+    // who asked, and a task for the former would start nothing for the
+    // latter.
+    let same_user = match (asked_by, process::user_sid()) {
+        (Some(asked_by), Ok(user)) => asked_by.eq_ignore_ascii_case(&user),
+        _ => true,
+    };
+    let result = if !same_user {
+        log::warn!("consent was given by another account; nothing was changed");
+        log::logger().flush();
+        return ExitCode::from(startup::EXIT_OTHER_ACCOUNT);
+    } else if enable {
+        std::env::current_exe().and_then(|executable| elevation::register(&executable))
+    } else {
+        elevation::unregister()
+    };
+    match &result {
+        Ok(()) => log::info!(
+            "run as administrator switched {}",
+            if enable { "on" } else { "off" }
+        ),
+        Err(error) => log::error!("cannot switch run as administrator: {error}"),
+    }
+    log::logger().flush();
+    exit_code(result)
+}
+
+fn run_application(options: RunOptions) -> ExitCode {
+    // A copy is running already, with whichever rights. At most it is asked
+    // to show itself.
+    if window::is_running(OWNER_CLASS) {
+        if options.show {
+            window::request_show(OWNER_CLASS);
+        }
         return ExitCode::SUCCESS;
     }
-    let Some(_instance) = SingleInstance::acquire("mondeck") else {
+    let executable = std::env::current_exe().ok();
+
+    // With "Run as administrator" on, the scheduled task starts the copy
+    // that stays, and this one only brought the request.
+    if !options.from_task
+        && !process::is_elevated()
+        && executable.as_deref().is_some_and(elevation::is_registered)
+        && elevation::start().is_ok()
+    {
+        if options.show {
+            show_when_running();
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let Some(instance) = SingleInstance::acquire("mondeck") else {
         return ExitCode::SUCCESS;
     };
     logger::init(&settings::log_path());
@@ -151,9 +260,22 @@ pub fn run() -> ExitCode {
         log::logger().flush();
         std::process::exit(101);
     }));
-    log::info!("mondeck {} starting", env!("CARGO_PKG_VERSION"));
+    log::info!(
+        "mondeck {} starting{}",
+        env!("CARGO_PKG_VERSION"),
+        if process::is_elevated() {
+            " with administrator rights"
+        } else {
+            ""
+        }
+    );
+    if let Some(executable) = &executable
+        && let Err(error) = autostart::follow(executable)
+    {
+        log::warn!("cannot update the start with Windows: {error}");
+    }
 
-    match start() {
+    let outcome = match start(options, executable.clone()) {
         Ok(()) => {
             log::info!("exiting");
             ExitCode::SUCCESS
@@ -162,13 +284,44 @@ pub fn run() -> ExitCode {
             log::error!("{error}");
             ExitCode::FAILURE
         }
+    };
+
+    // Only now may another copy start: this one has let go of the monitors,
+    // the hotkeys, its window and its name.
+    drop(instance);
+    if let (Some(successor), Some(executable)) = (SUCCESSOR.take(), executable) {
+        let started = match successor {
+            Successor::Elevated => elevation::start(),
+            Successor::Ordinary => shell::start_unelevated(&executable),
+        };
+        if let Err(error) = started {
+            log::error!("cannot start again: {error}");
+        }
+    }
+    log::logger().flush();
+    outcome
+}
+
+/// Waits for the copy that the scheduled task starts, and asks it to show
+/// its flyout.
+fn show_when_running() {
+    let deadline = Instant::now() + HANDOVER_TIMEOUT;
+    while Instant::now() < deadline {
+        if window::request_show(OWNER_CLASS) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
-fn start() -> Result<(), Box<dyn std::error::Error>> {
+fn start(
+    options: RunOptions,
+    executable: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let owner = window::create_owner(OWNER_CLASS, |event| match event {
         OwnerEvent::CloseRequested => quit(),
         OwnerEvent::DisplayChanged => post(App::on_display_change),
+        OwnerEvent::ShowRequested => post(App::show_flyout),
     })?;
     slint::BackendSelector::new()
         .backend_name("winit".to_owned())
@@ -192,10 +345,11 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    let texts = language(&config).texts();
     let flyout = Flyout::new()?;
     let rows = Rc::new(VecModel::<MonitorData>::default());
     flyout.set_monitors(rows.clone().into());
-    flyout.set_status(STATUS_SEARCHING.into());
+    flyout.set_status(texts.searching.into());
     flyout.set_wheel_step(wheel_step(&config));
     connect_flyout(&flyout);
 
@@ -203,7 +357,11 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     tray.set_image(tray_image());
     tray.set_about(format!("mondeck {}", env!("CARGO_PKG_VERSION")).into());
     tray.set_autostart(autostart::is_enabled());
+    let elevation_available = executable.as_deref().is_some_and(elevation::is_available);
+    tray.set_elevation_available(elevation_available);
+    tray.set_elevated(executable.as_deref().is_some_and(elevation::is_registered));
     connect_tray(&tray, config_path.clone());
+    show_texts(&flyout, &tray, texts);
 
     let worker = Worker::spawn(config.clone(), |event| post(move |app| app.on_event(event)))?;
     let hotkeys = HotkeyManager::new(|id| post(move |app| app.on_hotkey(id)))?;
@@ -211,6 +369,8 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App {
         flyout,
         tray,
+        texts,
+        executable,
         rows,
         monitors: Vec::new(),
         generation: 0,
@@ -228,12 +388,12 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     app.register_hotkeys(&config);
     if let Some(error) = config_error {
         // Shown when the flyout is opened; nothing pops up at logon.
-        app.set_notice(&format!("Конфигурация не загружена: {error}"), true, true);
+        app.set_notice(&fill(texts.config_not_loaded, error), true, true);
     }
     app.request_refresh(true, false);
     APP.with(|cell| *cell.borrow_mut() = Some(app));
 
-    if std::env::args().any(|argument| argument == "--show") {
+    if options.show {
         post(App::show_flyout);
     }
 
@@ -242,11 +402,32 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     // Stops the DDC thread and removes the hotkeys and the icon while the
     // toolkit is still around.
     APP.with(|cell| cell.borrow_mut().take());
+    // Gone before the process is, so that a copy started from here on does
+    // not take this one for running.
+    window::destroy_owner(owner);
     Ok(())
 }
 
 fn wheel_step(config: &Config) -> i32 {
     i32::from(config.general.wheel_step.max(1))
+}
+
+fn language(config: &Config) -> Language {
+    Language::choose(config.general.language, locale::display_language())
+}
+
+/// Puts the texts of a language into the parts of the interface that carry
+/// their own.
+fn show_texts(flyout: &Flyout, tray: &Tray, texts: &Texts) {
+    let flyout_texts = flyout.global::<ui::Texts>();
+    flyout_texts.set_not_responding(texts.not_responding.into());
+
+    let menu = tray.global::<ui::Texts>();
+    menu.set_menu_autostart(texts.menu_autostart.into());
+    menu.set_menu_elevated(texts.menu_elevated.into());
+    menu.set_menu_open_config(texts.menu_open_config.into());
+    menu.set_menu_reload_config(texts.menu_reload_config.into());
+    menu.set_menu_quit(texts.menu_quit.into());
 }
 
 /// The notification icon at the size Windows shows it, so it is not scaled.
@@ -300,6 +481,7 @@ fn connect_flyout(flyout: &Flyout) {
 fn connect_tray(tray: &Tray, config_path: PathBuf) {
     tray.on_activate(|| post(App::toggle_flyout));
     tray.on_toggle_autostart(|| post(App::toggle_autostart));
+    tray.on_toggle_elevation(|| post(App::toggle_elevation));
     tray.on_reload_config(|| post(App::reload_config));
     tray.on_open_config(move || {
         // Not through the application: starting the editor can make Windows
@@ -351,6 +533,13 @@ impl App {
             self.worker.send(Command::Write(write));
         }
         self.show_values();
+        if matches!(action, Action::Control { .. }) {
+            // What the flyout shows is an assumption until the monitor has
+            // been read again.
+            slint::Timer::single_shot(CONFIRM_DELAY, || {
+                with_app(|app| app.request_refresh(false, false));
+            });
+        }
     }
 
     fn set_level(&mut self, monitor: i32, kind: LevelKind, value: i32) {
@@ -424,14 +613,14 @@ impl App {
                     request.key
                 );
                 let text = match error.kind {
-                    DdcErrorKind::NeedsElevation => "Драйвер видеокарты разрешает эту команду \
-                        только программе с правами администратора. Установите mondeck \
-                        командой scripts\\install.ps1 -Elevated."
-                        .to_owned(),
-                    DdcErrorKind::Unsupported => {
-                        format!("Через эту видеокарту команду отправить нельзя: {error}")
+                    DdcErrorKind::NeedsElevation if self.tray.get_elevation_available() => {
+                        self.texts.needs_elevation.to_owned()
                     }
-                    DdcErrorKind::Failed => format!("Монитор не принял команду: {error}"),
+                    DdcErrorKind::NeedsElevation => {
+                        self.texts.needs_elevation_not_installed.to_owned()
+                    }
+                    DdcErrorKind::Unsupported => fill(self.texts.adapter_cannot_send, &error),
+                    DdcErrorKind::Failed => fill(self.texts.monitor_refused, &error),
                 };
                 self.announce(&text, true, false);
                 // The assumed state is wrong now; find out the real one.
@@ -483,11 +672,12 @@ impl App {
         } else {
             let rows: Vec<MonitorData> = self.monitors.iter().map(model::monitor_data).collect();
             self.rows.set_vec(rows);
-            self.tray.set_hint(model::hint(&self.monitors).into());
+            self.tray
+                .set_hint(model::hint(&self.monitors, self.texts).into());
         }
         self.flyout.set_status(
             if self.monitors.is_empty() {
-                STATUS_NONE
+                self.texts.no_monitors
             } else {
                 ""
             }
@@ -503,7 +693,8 @@ impl App {
                 self.rows.set_row_data(index, row);
             }
         }
-        self.tray.set_hint(model::hint(&self.monitors).into());
+        self.tray
+            .set_hint(model::hint(&self.monitors, self.texts).into());
     }
 
     fn toggle_flyout(&mut self) {
@@ -707,22 +898,23 @@ impl App {
             Ok(config) => {
                 let refused = self.register_hotkeys(&config);
                 self.flyout.set_wheel_step(wheel_step(&config));
+                self.texts = language(&config).texts();
+                show_texts(&self.flyout, &self.tray, self.texts);
+                self.tray
+                    .set_hint(model::hint(&self.monitors, self.texts).into());
                 self.worker.send(Command::Configure(config));
                 self.request_refresh(true, false);
                 if refused.is_empty() {
-                    self.announce("Конфигурация применена", false, false);
+                    self.announce(self.texts.config_applied, false, false);
                 } else {
-                    let text = format!(
-                        "Конфигурация применена, но эти сочетания заняты другой программой: {}",
-                        refused.join(", ")
-                    );
+                    let text = fill(self.texts.config_applied_hotkeys_taken, refused.join(", "));
                     self.announce(&text, true, false);
                 }
                 log::info!("configuration reloaded");
             }
             Err(error) => {
                 log::warn!("{error}");
-                self.announce(&format!("Конфигурация не применена: {error}"), true, true);
+                self.announce(&fill(self.texts.config_not_applied, error), true, true);
             }
         }
     }
@@ -738,5 +930,84 @@ impl App {
         }
         // The menu shows what is in the registry, whatever just happened.
         self.tray.set_autostart(autostart::is_enabled());
+    }
+
+    /// Switches "Run as administrator". Only an administrator may register
+    /// or remove the scheduled task behind it, so unless this copy already
+    /// runs as one, the program starts itself again for that and Windows
+    /// asks the user for consent.
+    fn toggle_elevation(&mut self) {
+        let Some(executable) = self.executable.clone() else {
+            return;
+        };
+        let enable = !elevation::is_registered(&executable);
+        log::info!(
+            "switching run as administrator {}",
+            if enable { "on" } else { "off" }
+        );
+        let result = if process::is_elevated() {
+            if enable {
+                elevation::register(&executable)
+            } else {
+                elevation::unregister()
+            }
+            .map(|()| true)
+        } else {
+            change_elevation_with_consent(&executable, enable)
+        };
+        let registered = elevation::is_registered(&executable);
+        // The menu shows what is registered, whatever just happened.
+        self.tray.set_elevated(registered);
+
+        match result {
+            Ok(true) if registered == enable => {
+                // The rights of a running program cannot change: another
+                // copy takes over, started the way that gives the rights
+                // now wanted.
+                let successor = match (enable, process::is_elevated()) {
+                    (true, false) => Some(Successor::Elevated),
+                    (false, true) => Some(Successor::Ordinary),
+                    _ => None,
+                };
+                if successor.is_some() {
+                    SUCCESSOR.set(successor);
+                    quit();
+                }
+            }
+            Ok(true) => {
+                log::error!("the scheduled task is not as it was asked for");
+                self.announce(
+                    &fill(self.texts.elevation_not_changed, "schtasks"),
+                    true,
+                    false,
+                );
+            }
+            Ok(false) => self.announce(self.texts.elevation_other_account, true, false),
+            Err(error) if error.raw_os_error() == Some(elevation::DECLINED) => {
+                log::info!("consent was declined");
+            }
+            Err(error) => {
+                log::error!("cannot switch run as administrator: {error}");
+                self.announce(&fill(self.texts.elevation_not_changed, error), true, false);
+            }
+        }
+    }
+}
+
+/// Has a copy of this program, started with administrator rights, register
+/// or remove the scheduled task. Returns false when the consent was given
+/// with another account, for which nothing is changed.
+fn change_elevation_with_consent(executable: &Path, enable: bool) -> io::Result<bool> {
+    let switch = if enable { "on" } else { "off" };
+    let arguments = match process::user_sid() {
+        Ok(user) => format!("--elevation {switch} --user {user}"),
+        Err(_) => format!("--elevation {switch}"),
+    };
+    match elevation::run_elevated(executable, &arguments)? {
+        0 => Ok(true),
+        code if code == u32::from(startup::EXIT_OTHER_ACCOUNT) => Ok(false),
+        code => Err(io::Error::other(format!(
+            "the program ended with code {code}; see the log"
+        ))),
     }
 }

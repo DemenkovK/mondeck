@@ -45,3 +45,19 @@ code = 0xF4
 source = 0x50
 value = 0xD1
 seen_as = "GSM77D4"
+
+# The USB upstream port, "USB Selection" in the monitor's menu. The monitor
+# moves it along with the input by itself; this is for moving it alone.
+#
+# VCP 0x55 flips the port on any write, through the standard address. LG's
+# own software writes 3 and offers the feature when bit 0x2000 of VCP 0xA1 is
+# set. The code reads 1 on USB-C and 0 on USB-B, as seen from the USB-C input.
+[[monitor.control]]
+id = "usb"
+name = "USB"
+code = 0x55
+toggle = 3
+options = [
+    { id = "usbc", name = "USB-C", value = 1 },
+    { id = "usbb", name = "USB-B", value = 0 },
+]

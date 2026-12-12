@@ -16,6 +16,23 @@ pub(crate) fn from_wide(buffer: &[u16]) -> String {
     String::from_utf16_lossy(&buffer[..end])
 }
 
+/// Text of a NUL-terminated UTF-16 string that Windows handed out.
+///
+/// # Safety
+///
+/// `text` must point to UTF-16 units that end with a NUL, all of them
+/// readable for the duration of the call.
+pub(crate) unsafe fn from_wide_pointer(text: *const u16) -> String {
+    let mut length = 0;
+    // SAFETY: the caller guarantees a terminating NUL, so every unit up to
+    // and including it may be read.
+    while unsafe { *text.add(length) } != 0 {
+        length += 1;
+    }
+    // SAFETY: the units counted above are readable and initialised.
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) })
+}
+
 pub(crate) fn last_error() -> u32 {
     // SAFETY: GetLastError has no preconditions.
     unsafe { GetLastError() }
@@ -37,5 +54,15 @@ mod tests {
         assert_eq!(from_wide(&[0x61, 0x62]), "ab");
         assert_eq!(from_wide(&[]), "");
         assert_eq!(from_wide(&wide("Экран")), "Экран");
+    }
+
+    #[test]
+    fn wide_pointers_are_read_up_to_the_nul() {
+        let text = wide("Экран 1");
+        // SAFETY: `wide` ends the buffer with a NUL.
+        assert_eq!(unsafe { from_wide_pointer(text.as_ptr()) }, "Экран 1");
+        let empty = wide("");
+        // SAFETY: as above.
+        assert_eq!(unsafe { from_wide_pointer(empty.as_ptr()) }, "");
     }
 }

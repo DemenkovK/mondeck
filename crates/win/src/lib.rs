@@ -9,13 +9,16 @@
 pub mod autostart;
 pub mod clock;
 pub mod ddc;
+pub mod elevation;
 pub mod hotkeys;
 pub mod i2c;
 pub mod instance;
+pub mod locale;
 pub mod process;
 pub mod screen;
 pub mod settings;
 pub mod shell;
+pub mod system;
 pub mod theme;
 mod util;
 pub mod window;

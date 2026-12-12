@@ -46,12 +46,28 @@ pub struct Config {
 pub struct General {
     /// Change per mouse wheel notch over a slider.
     pub wheel_step: u16,
+    pub language: Language,
 }
 
 impl Default for General {
     fn default() -> Self {
-        Self { wheel_step: 2 }
+        Self {
+            wheel_step: 2,
+            language: Language::Auto,
+        }
     }
+}
+
+/// Language of the interface.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    /// The display language of Windows where the program has it, otherwise
+    /// English.
+    #[default]
+    Auto,
+    En,
+    Ru,
 }
 
 /// Settings for the monitors whose hardware id is listed in `match`.
@@ -104,6 +120,12 @@ pub struct ControlDef {
     /// DDC source address for all options; see [`InputDef::source`].
     #[serde(default)]
     pub source: Option<u8>,
+    /// For a feature that the monitor only flips, whatever is written to it:
+    /// the value to write for a flip. The `value` of each option is then
+    /// what the code reads back while that option is active, and choosing
+    /// an option writes only when the monitor reports the other one.
+    #[serde(default)]
+    pub toggle: Option<u16>,
     pub options: Vec<OptionDef>,
 }
 
@@ -184,6 +206,22 @@ impl Config {
                 if control.options.is_empty() {
                     return Err(ConfigError::Invalid(format!("{place}: no options")));
                 }
+                if control.toggle.is_some() {
+                    if control.source.is_some() {
+                        return Err(ConfigError::Invalid(format!(
+                            "{place}: `toggle` cannot be combined with `source`, because the state is read back through the standard address"
+                        )));
+                    }
+                    let two_states = matches!(
+                        control.options.as_slice(),
+                        [first, second] if first.value != second.value
+                    );
+                    if !two_states {
+                        return Err(ConfigError::Invalid(format!(
+                            "{place}: `toggle` needs exactly two options with different values"
+                        )));
+                    }
+                }
                 check_ids(
                     &place,
                     "option",
@@ -245,6 +283,7 @@ mod tests {
         let config = Config::parse("").expect("valid configuration");
         assert_eq!(config, Config::default());
         assert_eq!(config.general.wheel_step, 2);
+        assert_eq!(config.general.language, Language::Auto);
         assert!(config.hotkeys.is_empty());
         assert!(config.monitors.is_empty());
     }
@@ -428,6 +467,46 @@ mod tests {
     }
 
     #[test]
+    fn language_is_one_of_the_known_ones() {
+        let language = |text: &str| Config::parse(text).map(|config| config.general.language);
+        assert_eq!(
+            language("[general]\nlanguage = \"ru\"\n").expect("valid"),
+            Language::Ru
+        );
+        assert_eq!(
+            language("[general]\nlanguage = \"en\"\n").expect("valid"),
+            Language::En
+        );
+        assert_eq!(
+            language("[general]\nlanguage = \"auto\"\n").expect("valid"),
+            Language::Auto
+        );
+        assert!(error("[general]\nlanguage = \"de\"\n").contains("de"));
+    }
+
+    #[test]
+    fn toggle_control_needs_two_states_it_can_read_back() {
+        let control = |extra: &str, options: &str| {
+            format!(
+                "[[monitor]]\nmatch = [\"*\"]\n[[monitor.control]]\nid = \"usb\"\ncode = 0x55\ntoggle = 3\n{extra}options = [{options}]\n"
+            )
+        };
+        let two = "{ id = \"c\", value = 1 }, { id = \"b\", value = 0 }";
+        let config = Config::parse(&control("", two)).expect("valid configuration");
+        assert_eq!(config.monitors[0].controls[0].toggle, Some(3));
+
+        assert!(error(&control("", "{ id = \"c\", value = 1 }")).contains("exactly two"));
+        assert!(
+            error(&control(
+                "",
+                "{ id = \"c\", value = 1 }, { id = \"b\", value = 1 }"
+            ))
+            .contains("different values")
+        );
+        assert!(error(&control("source = 0x50\n", two)).contains("`source`"));
+    }
+
+    #[test]
     fn source_address_and_own_hardware_id_are_read() {
         let config = Config::parse(
             r#"
@@ -459,6 +538,7 @@ mod tests {
         assert_eq!(profile.inputs[1].source, None);
         assert_eq!(profile.inputs[1].seen_as, None);
         assert_eq!(profile.controls[0].source, Some(0x50));
+        assert_eq!(profile.controls[0].toggle, None);
     }
 
     #[test]
@@ -476,6 +556,18 @@ mod tests {
                     .iter()
                     .all(|input| input.code == 0xF4 && input.source == Some(0x50))
             );
+            // The USB upstream switch flips and is read back from VCP 0x55.
+            let usb = &profile.controls[0];
+            assert_eq!(
+                (usb.id.as_str(), usb.code, usb.toggle),
+                ("usb", 0x55, Some(3))
+            );
+            let options: Vec<(&str, u16)> = usb
+                .options
+                .iter()
+                .map(|option| (option.id.as_str(), option.value))
+                .collect();
+            assert_eq!(options, [("usbc", 1), ("usbb", 0)]);
         }
     }
 

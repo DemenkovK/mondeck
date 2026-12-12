@@ -6,9 +6,11 @@
 #![cfg(windows)]
 
 pub mod app;
+pub mod i18n;
 pub mod logger;
 pub mod model;
 pub mod placement;
+pub mod startup;
 pub mod worker;
 
 /// Types generated from `ui/app.slint`.

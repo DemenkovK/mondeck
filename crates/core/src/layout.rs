@@ -27,6 +27,9 @@ pub struct Control {
     pub id: String,
     pub label: String,
     pub options: Vec<Choice>,
+    /// Set when the monitor only flips this feature: the value to write for
+    /// a flip. The options then carry the values the code reads back.
+    pub toggle: Option<u16>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -112,6 +115,7 @@ pub fn resolve(
                             source: control.source,
                         })
                         .collect(),
+                    toggle: control.toggle,
                 })
                 .collect()
         })
@@ -248,6 +252,7 @@ mod tests {
                         source: None,
                     },
                 ],
+                toggle: None,
             }]
         );
         // Sliders still come from the capabilities.

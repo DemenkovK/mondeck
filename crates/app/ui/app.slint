@@ -30,6 +30,17 @@ export struct MonitorData {
     controls: [ControlData],
 }
 
+// Texts in the language of the interface. The values here are the English
+// ones; the Rust side replaces them all when it knows the language.
+export global Texts {
+    in property <string> not-responding: "not responding";
+    in property <string> menu-autostart: "Start with Windows";
+    in property <string> menu-elevated: "Run as administrator";
+    in property <string> menu-open-config: "Open configuration";
+    in property <string> menu-reload-config: "Reload configuration";
+    in property <string> menu-quit: "Quit";
+}
+
 // Colours of the Windows 11 flyouts in both colour modes.
 export global Theme {
     in property <bool> dark: true;
@@ -284,7 +295,7 @@ component MonitorCard inherits Rectangle {
 
             if !root.data.online: Text {
                 horizontal-stretch: 0;
-                text: "нет связи";
+                text: Texts.not-responding;
                 color: Theme.text-dim;
                 font-size: 12px;
                 vertical-alignment: center;
@@ -453,10 +464,15 @@ export component Tray inherits SystemTrayIcon {
     in property <string> hint: "mondeck";
     in property <string> about;
     in-out property <bool> autostart;
+    // Whether this copy of the program can be made to run with administrator
+    // rights at all, and whether it is.
+    in property <bool> elevation-available;
+    in-out property <bool> elevated;
 
     // The icon was clicked with the left button.
     callback activate();
     callback toggle-autostart();
+    callback toggle-elevation();
     callback open-config();
     callback reload-config();
     callback quit();
@@ -469,7 +485,7 @@ export component Tray inherits SystemTrayIcon {
 
     Menu {
         MenuItem {
-            title: "Запускать вместе с Windows";
+            title: Texts.menu-autostart;
             checkable: true;
             checked <=> root.autostart;
             activated => {
@@ -477,15 +493,26 @@ export component Tray inherits SystemTrayIcon {
             }
         }
 
+        if root.elevation-available: MenuItem {
+            title: Texts.menu-elevated;
+            checkable: true;
+            checked <=> root.elevated;
+            activated => {
+                root.toggle-elevation();
+            }
+        }
+
+        MenuSeparator { }
+
         MenuItem {
-            title: "Открыть конфигурацию";
+            title: Texts.menu-open-config;
             activated => {
                 root.open-config();
             }
         }
 
         MenuItem {
-            title: "Перечитать конфигурацию";
+            title: Texts.menu-reload-config;
             activated => {
                 root.reload-config();
             }
@@ -499,7 +526,7 @@ export component Tray inherits SystemTrayIcon {
         }
 
         MenuItem {
-            title: "Выход";
+            title: Texts.menu-quit;
             activated => {
                 root.quit();
             }

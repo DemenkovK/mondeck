@@ -18,6 +18,9 @@ pub struct MockMonitor {
     pub capability_failures: u32,
     pub capability_requests: u32,
     pub values: BTreeMap<u8, VcpValue>,
+    /// Codes that ignore the value written to them and switch between these
+    /// two values on every write.
+    pub flips: BTreeMap<u8, (u16, u16)>,
     /// Number of upcoming requests that fail, per VCP code.
     pub failures: BTreeMap<u8, u32>,
     /// Makes every request fail, like a monitor switched to another input.
@@ -40,6 +43,14 @@ impl MockMonitor {
 
     pub fn with_value(mut self, code: u8, current: u16, maximum: u16) -> Self {
         self.values.insert(code, VcpValue::new(current, maximum));
+        self
+    }
+
+    /// A feature that reads `current` and flips to `other` and back on any
+    /// write.
+    pub fn with_flip(mut self, code: u8, current: u16, other: u16) -> Self {
+        self.values.insert(code, VcpValue::new(current, 1));
+        self.flips.insert(code, (current, other));
         self
     }
 
@@ -104,8 +115,14 @@ impl Ddc for MockDdc {
         let mut monitor = self.monitor();
         monitor.check(code)?;
         monitor.writes.push((code, value));
-        let maximum = monitor.values.get(&code).map_or(0, |reply| reply.maximum);
-        monitor.values.insert(code, VcpValue::new(value, maximum));
+        let before = monitor.values.get(&code).copied();
+        let maximum = before.map_or(0, |reply| reply.maximum);
+        let after = match monitor.flips.get(&code) {
+            Some(&(first, second)) if before.map(|reply| reply.current) == Some(first) => second,
+            Some(&(first, _)) => first,
+            None => value,
+        };
+        monitor.values.insert(code, VcpValue::new(after, maximum));
         Ok(())
     }
 

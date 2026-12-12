@@ -30,6 +30,12 @@ impl VcpValue {
     pub const fn low_byte(self) -> u16 {
         self.current & 0x00FF
     }
+
+    /// Whether the reply stands for `value`. A value that fits into one byte
+    /// is compared with the low byte only: monitors put noise in the high one.
+    pub const fn reads_as(self, value: u16) -> bool {
+        self.current == value || (value <= 0xFF && self.low_byte() == value)
+    }
 }
 
 struct InputName {

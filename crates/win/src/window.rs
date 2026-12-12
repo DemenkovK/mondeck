@@ -2,17 +2,26 @@
 
 use std::io;
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, FindWindowW, GWLP_USERDATA,
-    GetWindowLongPtrW, MSGFLT_ALLOW, PostMessageW, RegisterClassW, SetForegroundWindow,
+    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, FindWindowW, GWLP_USERDATA, GetWindowLongPtrW, GetWindowThreadProcessId,
+    MSGFLT_ALLOW, PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
     SetWindowLongPtrW, WM_CLOSE, WM_DISPLAYCHANGE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
+use windows_sys::w;
 
+use crate::process;
 use crate::util::{last_error, wide};
+
+/// How long a process is given to end after its window is gone, when the
+/// process itself cannot be waited on.
+const EXIT_GRACE: Duration = Duration::from_millis(500);
 
 /// What the owner window hears from Windows on behalf of the application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +31,18 @@ pub enum OwnerEvent {
     CloseRequested,
     /// A monitor was connected, disconnected or reconfigured.
     DisplayChanged,
+    /// Another start of the program asked this one to show itself; see
+    /// [`request_show`].
+    ShowRequested,
+}
+
+/// Number of the message that asks a running application to show itself.
+/// Registered by name, which gives every process the same number; zero if
+/// Windows refused.
+fn show_message() -> u32 {
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    // SAFETY: the name is a NUL-terminated literal.
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("mondeck.show")) })
 }
 
 type OwnerHandler = Box<dyn Fn(OwnerEvent)>;
@@ -81,11 +102,27 @@ pub fn create_owner(class_name: &str, handler: impl Fn(OwnerEvent) + 'static) ->
     // SAFETY: the window is valid and the pointer is never freed.
     unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, handler as isize) };
     // An elevated process does not receive messages from ordinary ones. The
-    // request to close is let through, so that `request_close` works whoever
-    // sends it; it can do no more than end the application.
-    // SAFETY: the window is valid; the optional result structure is omitted.
-    unsafe { ChangeWindowMessageFilterEx(window, WM_CLOSE, MSGFLT_ALLOW, null_mut()) };
+    // requests to close and to show are let through, so that they work
+    // whoever sends them; they can do no more than end the application or
+    // open its flyout.
+    for message in [WM_CLOSE, show_message()] {
+        if message != 0 {
+            // SAFETY: the window is valid; the optional result structure is
+            // omitted.
+            unsafe { ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, null_mut()) };
+        }
+    }
     Ok(window as isize)
+}
+
+/// Destroys an owner window before its thread ends, together with the
+/// windows it owns. From then on the application no longer counts as
+/// running; see [`is_running`]. Must be called on the thread that created
+/// the window.
+pub fn destroy_owner(window: isize) {
+    // SAFETY: DestroyWindow validates the handle and refuses windows of
+    // other threads. The handler stays allocated, as documented.
+    unsafe { DestroyWindow(window as HWND) };
 }
 
 unsafe extern "system" fn owner_proc(
@@ -97,6 +134,8 @@ unsafe extern "system" fn owner_proc(
     let event = match message {
         WM_CLOSE => Some(OwnerEvent::CloseRequested),
         WM_DISPLAYCHANGE => Some(OwnerEvent::DisplayChanged),
+        // Zero is not a message of ours but a registration that failed.
+        other if other != 0 && other == show_message() => Some(OwnerEvent::ShowRequested),
         _ => None,
     };
     if let Some(event) = event {
@@ -117,17 +156,93 @@ unsafe extern "system" fn owner_proc(
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
+/// The owner window of the given class, in whichever process it lives; null
+/// when there is none.
+fn find(class_name: &str) -> HWND {
+    let class_name = wide(class_name);
+    // SAFETY: the class name is NUL-terminated; a null title matches any.
+    unsafe { FindWindowW(class_name.as_ptr(), null()) }
+}
+
+/// The process a window belongs to, or zero.
+fn process_of(window: HWND) -> u32 {
+    let mut process_id = 0u32;
+    // SAFETY: GetWindowThreadProcessId validates the handle itself, and the
+    // out pointer is valid.
+    unsafe { GetWindowThreadProcessId(window, &mut process_id) };
+    process_id
+}
+
+/// Whether an application with an owner window of the given class is
+/// running, in whichever process and with whichever rights.
+pub fn is_running(class_name: &str) -> bool {
+    !find(class_name).is_null()
+}
+
 /// Asks the owner window of the given class, in whichever process it lives,
 /// to close. Returns false when there is no such window.
 pub fn request_close(class_name: &str) -> bool {
-    let class_name = wide(class_name);
-    // SAFETY: the class name is NUL-terminated; a null title matches any.
-    let window = unsafe { FindWindowW(class_name.as_ptr(), null()) };
+    let window = find(class_name);
     if window.is_null() {
         return false;
     }
     // SAFETY: PostMessageW validates the handle itself.
     unsafe { PostMessageW(window, WM_CLOSE, 0, 0) != 0 }
+}
+
+/// Asks the application behind the owner window of the given class to exit
+/// and waits until it has, so that its files can be replaced. Returns false
+/// when it is still there after `timeout`, and true right away when there is
+/// no such window.
+pub fn close_and_wait(class_name: &str, timeout: Duration) -> bool {
+    let window = find(class_name);
+    if window.is_null() {
+        return true;
+    }
+    let process_id = process_of(window);
+    // SAFETY: PostMessageW validates the handle itself.
+    if unsafe { PostMessageW(window, WM_CLOSE, 0, 0) } == 0 {
+        return false;
+    }
+    if process_id != 0
+        && let Some(exited) = process::wait_for_exit(process_id, timeout)
+    {
+        return exited;
+    }
+    // The process may not be waited on, as one with administrator rights may
+    // not from an ordinary one. Its window goes when its thread ends, which
+    // is shortly before the process does.
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if find(class_name).is_null() {
+            std::thread::sleep(EXIT_GRACE);
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// Asks the application behind the owner window of the given class to show
+/// itself; it hears of that as [`OwnerEvent::ShowRequested`]. Returns false
+/// when there is no such window.
+///
+/// Windows reserves the foreground for the process the user last interacted
+/// with, which is the caller: it was just started by the user. The right is
+/// passed on, so that what the other process shows can take the keyboard.
+pub fn request_show(class_name: &str) -> bool {
+    let window = find(class_name);
+    let message = show_message();
+    if window.is_null() || message == 0 {
+        return false;
+    }
+    let process_id = process_of(window);
+    if process_id != 0 {
+        // SAFETY: the function validates the process identifier itself.
+        unsafe { AllowSetForegroundWindow(process_id) };
+    }
+    // SAFETY: PostMessageW validates the handle itself.
+    unsafe { PostMessageW(window, message, 0, 0) != 0 }
 }
 
 /// Makes a window the foreground window, so that it receives keyboard input
@@ -224,6 +339,65 @@ mod tests {
     #[test]
     fn close_request_without_a_window_reports_it() {
         assert!(!request_close(&class("nobody")));
+    }
+
+    /// Delivers the messages that are waiting for this thread.
+    fn pump() {
+        let mut message = MSG::default();
+        // SAFETY: `message` is a valid out structure; a null window asks for
+        // the messages of all windows of this thread.
+        while unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+            // SAFETY: the message was just filled in by PeekMessageW.
+            unsafe { DispatchMessageW(&message) };
+        }
+    }
+
+    #[test]
+    fn show_request_reaches_the_owner_through_its_class() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let log = events.clone();
+        let name = class("show");
+        assert!(!is_running(&name));
+        assert!(!request_show(&name));
+
+        create_owner(&name, move |event| log.borrow_mut().push(event)).expect("window");
+        assert!(is_running(&name));
+        assert!(request_show(&name));
+        pump();
+        assert_eq!(*events.borrow(), [OwnerEvent::ShowRequested]);
+    }
+
+    #[test]
+    fn destroyed_owner_no_longer_counts_as_running() {
+        let name = class("destroyed");
+        let window = create_owner(&name, |_| {}).expect("window");
+        assert!(is_running(&name));
+        destroy_owner(window);
+        assert!(!is_running(&name));
+        // SAFETY: IsWindow accepts any value.
+        assert_eq!(unsafe { IsWindow(window as HWND) }, 0);
+    }
+
+    #[test]
+    fn waiting_for_an_application_that_is_not_there_succeeds_at_once() {
+        let started = Instant::now();
+        assert!(close_and_wait(&class("gone"), Duration::from_secs(30)));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn application_that_stays_is_reported_after_the_timeout() {
+        let closed = Rc::new(Cell::new(false));
+        let flag = closed.clone();
+        let name = class("stays");
+        create_owner(&name, move |event| {
+            flag.set(event == OwnerEvent::CloseRequested)
+        })
+        .expect("window");
+        // The window belongs to this very process, which does not exit.
+        assert!(!close_and_wait(&name, Duration::from_millis(100)));
+        pump();
+        assert!(closed.get(), "it was asked to close all the same");
     }
 
     #[test]

@@ -126,7 +126,8 @@ fn sample_states() -> Vec<MonitorState> {
             controls: vec![Control {
                 id: "usb".to_owned(),
                 label: "USB".to_owned(),
-                options: vec![choice("Ноутбук"), choice("ПК")],
+                options: vec![choice("USB-C"), choice("USB-B")],
+                toggle: None,
             }],
             own_input: None,
         },
@@ -181,7 +182,7 @@ fn flyout_renders_in_every_state() {
     flyout.show().expect("the flyout is shown");
 
     // Nothing to control: only the status line.
-    flyout.set_status("Мониторы с DDC/CI не найдены".into());
+    flyout.set_status("No monitors with DDC/CI found".into());
     let empty = render(&window, &flyout);
     empty.save("flyout-empty");
     let empty_height = flyout.get_content_height();
@@ -227,7 +228,9 @@ fn flyout_renders_in_every_state() {
 
     // A notice makes the flyout taller and uses the caution colour.
     flyout.global::<Theme>().set_dark(true);
-    flyout.set_notice("Конфигурация не применена: config.toml: unknown field `wheel_stpe`".into());
+    flyout.set_notice(
+        "The configuration was not applied: config.toml: unknown field `wheel_stpe`".into(),
+    );
     flyout.set_notice_is_problem(true);
     let notice = render(&window, &flyout);
     notice.save("flyout-notice");
