@@ -75,7 +75,9 @@ Invoke-Tool {
         "-dVersion=$Version" "-dBinaries=$binaries" "-dIcon=$icon" "-dLicense=$(Join-Path $root 'LICENSE')" `
         -out $object (Join-Path $root 'installer\mondeck.wxs')
 }
-Invoke-Tool { & (Join-Path $wix 'light.exe') -nologo -out $installer $object }
+# Warning 1076 is the validator noting that a package of the same version
+# replaces the installed one, which is intended; see MajorUpgrade.
+Invoke-Tool { & (Join-Path $wix 'light.exe') -nologo -sw1076 -out $installer $object }
 Remove-Item $object, ([System.IO.Path]::ChangeExtension($installer, '.wixpdb')) -ErrorAction SilentlyContinue
 
 $installer

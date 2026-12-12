@@ -135,9 +135,20 @@
                   Return="ignore" />
 
     <!--
+      A copy from somewhere else may be running: one that was unpacked from
+      the zip file and tried before installing. The installed program asks it
+      to leave, so that it is the installed one that runs from here on.
+    -->
+    <CustomAction Id="StopOtherCopy"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]mondeck.exe&quot; --quit"
+                  Execute="immediate"
+                  Return="ignore" />
+
+    <!--
       Started with the rights of the user, not of the installer, and left
       running. Not when nobody is watching: an unattended installation shows
-      nothing, and the program follows at the next logon.
+      nothing and stops nothing, and the program follows at the next logon.
     -->
     <CustomAction Id="StartProgram"
                   Directory="INSTALLFOLDER"
@@ -154,7 +165,8 @@
       <Custom Action="DisableAutostart" After="InstallInitialize">(REMOVE="ALL") AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="RemoveElevationTask" After="DisableAutostart">(REMOVE="ALL") AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="EnableAutostart" After="InstallFiles">NOT Installed AND NOT WIX_UPGRADE_DETECTED</Custom>
-      <Custom Action="StartProgram" After="InstallFinalize"><![CDATA[NOT (REMOVE="ALL") AND UILevel > 2]]></Custom>
+      <Custom Action="StopOtherCopy" After="InstallFinalize"><![CDATA[NOT (REMOVE="ALL") AND UILevel > 2]]></Custom>
+      <Custom Action="StartProgram" After="StopOtherCopy"><![CDATA[NOT (REMOVE="ALL") AND UILevel > 2]]></Custom>
     </InstallExecuteSequence>
   </Product>
 </Wix>

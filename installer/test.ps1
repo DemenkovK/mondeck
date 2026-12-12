@@ -94,9 +94,8 @@ Check 'the task has no trigger of its own' ($task -notlike '*<LogonTrigger>*' -a
 Check 'the definition file is not left behind' (-not (Test-Path (Join-Path $folder 'elevation-task.xml')))
 
 '--- The program itself'
-# Whether a program for the notification area can run depends on the session
-# the job is given, so this part reports and only counts what must hold
-# anywhere: the program can always be asked to leave.
+# The job runs in a session with a desktop, so the program can run for real:
+# started by the task, as it is on a user's computer.
 Remove-Item $log -ErrorAction SilentlyContinue
 schtasks.exe /Run /TN mondeck | Out-Null
 $deadline = (Get-Date).AddSeconds(20)
@@ -104,9 +103,11 @@ while (-not (Get-Process mondeck -ErrorAction SilentlyContinue) -and (Get-Date) 
     Start-Sleep -Milliseconds 250
 }
 Start-Sleep -Seconds 3
-$running = [bool](Get-Process mondeck -ErrorAction SilentlyContinue)
-"  note  started by the task and still running: $running"
-if (Test-Path $log) { Get-Content $log | ForEach-Object { "        $_" } } else { '        (no log was written)' }
+Check 'the task starts the program, and it stays' ([bool](Get-Process mondeck -ErrorAction SilentlyContinue))
+$lines = if (Test-Path $log) { @(Get-Content $log) } else { @('(no log was written)') }
+$lines | ForEach-Object { "        $_" }
+Check 'it runs with administrator rights' ([bool]($lines -match 'starting with administrator rights'))
+Check 'a second start leaves the first one alone' ((Invoke-Program '--show') -eq 0 -and @(Get-Process mondeck -ErrorAction SilentlyContinue).Count -eq 1)
 Check 'the running copy leaves when asked' ((Invoke-Program '--quit') -eq 0)
 Start-Sleep -Milliseconds 500
 Check 'no copy is left running' (-not (Get-Process mondeck -ErrorAction SilentlyContinue))
@@ -135,3 +136,6 @@ Check 'nothing is registered with Windows' ((Get-Installed).Count -eq 0)
 
 if ($script:failures -gt 0) { throw "$($script:failures) check(s) failed" }
 'All checks passed.'
+# The last program asked above answers "there is no such task" with a failure
+# code, which the calling shell would otherwise take for the script's own.
+exit 0
