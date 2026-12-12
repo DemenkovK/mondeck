@@ -46,16 +46,20 @@ jobs:
           fetch "$checker" editorconfig-checker.tar.gz "$checker_sha256"
 
           tools="$RUNNER_TEMP/tools"
-          mkdir "$tools"
+          unpacked="$RUNNER_TEMP/unpacked"
+          mkdir "$tools" "$unpacked"
           tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$tools" gitleaks
-          tar -xzf "$RUNNER_TEMP/editorconfig-checker.tar.gz" -C "$tools" --strip-components=1 bin/editorconfig-checker-linux-amd64
+          # This archive holds the program under a name that tells the
+          # platform, in a folder of its own.
+          tar -xzf "$RUNNER_TEMP/editorconfig-checker.tar.gz" -C "$unpacked"
+          install "$(find "$unpacked" -type f -name 'editorconfig-checker*' | head -n 1)" "$tools/editorconfig-checker"
           echo "$tools" >> "$GITHUB_PATH"
 
       # Encoding, line endings, trailing whitespace, final newlines and tabs,
       # as .editorconfig asks. The width of the indentation is left out:
       # continuation lines are aligned, which is no multiple of anything.
       - name: Formatting of all files
-        run: editorconfig-checker-linux-amd64 -disable-indent-size -format github-actions
+        run: editorconfig-checker -disable-indent-size -format github-actions
 
       # Tokens, keys and passwords, in every commit.
       - name: Secrets
