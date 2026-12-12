@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use mondeck_core::config::{Config, ConfigError, DEFAULT_CONFIG};
 
+use crate::process;
+
 const APP_DIR: &str = "mondeck";
 
 #[derive(Debug, thiserror::Error)]
@@ -29,9 +31,18 @@ fn base(variable: &str) -> PathBuf {
     std::env::var_os(variable).map_or_else(std::env::temp_dir, PathBuf::from)
 }
 
-/// Reads the configuration file. A missing file is created from the
-/// commented template and yields the default configuration.
+/// Reads the configuration file. A missing file yields the default
+/// configuration and is created from the commented template, for the user
+/// to edit.
+///
+/// A process with administrator rights only reads. The folder of the file
+/// belongs to the user, whose other programs could make a write from here
+/// land somewhere else.
 pub fn load_config(path: &Path) -> Result<Config, LoadError> {
+    load(path, !process::is_elevated())
+}
+
+fn load(path: &Path, create: bool) -> Result<Config, LoadError> {
     let io_error = |source| LoadError::Io {
         path: path.to_owned(),
         source,
@@ -39,10 +50,12 @@ pub fn load_config(path: &Path) -> Result<Config, LoadError> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if let Some(directory) = path.parent() {
-                std::fs::create_dir_all(directory).map_err(io_error)?;
+            if create {
+                if let Some(directory) = path.parent() {
+                    std::fs::create_dir_all(directory).map_err(io_error)?;
+                }
+                std::fs::write(path, DEFAULT_CONFIG).map_err(io_error)?;
             }
-            std::fs::write(path, DEFAULT_CONFIG).map_err(io_error)?;
             DEFAULT_CONFIG.to_owned()
         }
         Err(error) => return Err(io_error(error)),
@@ -70,13 +83,22 @@ mod tests {
     fn missing_file_is_created_from_the_template() {
         let directory = scratch("create");
         let path = directory.join("nested").join("config.toml");
-        let config = load_config(&path).expect("template is valid");
+        let config = load(&path, true).expect("template is valid");
         assert_eq!(config, Config::default());
         assert_eq!(
             std::fs::read_to_string(&path).expect("file was written"),
             DEFAULT_CONFIG
         );
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn missing_file_is_left_missing_when_only_reading() {
+        let directory = scratch("read-only");
+        let path = directory.join("nested").join("config.toml");
+        let config = load(&path, false).expect("defaults");
+        assert_eq!(config, Config::default());
+        assert!(!directory.exists(), "nothing was created");
     }
 
     #[test]
@@ -87,7 +109,7 @@ mod tests {
         let text = "\u{FEFF}[general]\nwheel_step = 7\n";
         std::fs::write(&path, text).expect("file written");
         assert_eq!(
-            load_config(&path).expect("valid file").general.wheel_step,
+            load(&path, false).expect("valid file").general.wheel_step,
             7
         );
         assert_eq!(

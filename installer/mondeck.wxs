@@ -42,6 +42,11 @@
         <Directory Id="INSTALLFOLDER" Name="mondeck">
           <Component Id="Program" Guid="*">
             <File Id="mondeck.exe" Source="$(var.Binaries)\mondeck.exe" KeyPath="yes" />
+            <!--
+              A copy that runs as administrator keeps its log here and not in
+              the user's folders, which other programs could redirect.
+            -->
+            <RemoveFile Id="ProgramLog" Name="mondeck.log" On="uninstall" />
           </Component>
 
           <Component Id="CommandLineTool" Guid="*">
@@ -107,12 +112,14 @@
       A program for the notification area is expected to be there after the
       next logon. That is switched on once, for the user who installs, and is
       theirs to switch off in the menu of the icon; an update leaves it alone.
+      On a terminal server, too, it is the user's own registry that is meant.
     -->
     <CustomAction Id="EnableAutostart"
                   Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[INSTALLFOLDER]mondeck.exe&quot; --autostart on"
                   Execute="deferred"
                   Impersonate="yes"
+                  TerminalServerAware="yes"
                   Return="ignore" />
 
     <!-- Removal takes along what the program registered for the user... -->
@@ -121,6 +128,7 @@
                   ExeCommand="&quot;[INSTALLFOLDER]mondeck.exe&quot; --autostart off"
                   Execute="deferred"
                   Impersonate="yes"
+                  TerminalServerAware="yes"
                   Return="ignore" />
 
     <!--

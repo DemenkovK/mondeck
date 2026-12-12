@@ -70,14 +70,21 @@ Invoke-Tool { & $cargo run --release --locked --quiet --manifest-path $manifest 
 
 $object = Join-Path $OutputDirectory 'mondeck.wixobj'
 $installer = Join-Path $OutputDirectory "mondeck-$Version-x64.msi"
+# An installer of an earlier version may be left from a previous build, or
+# come back with the build cache in CI; whoever takes "the installer" from
+# this folder must find one.
+Remove-Item (Join-Path $OutputDirectory 'mondeck-*-x64.msi') -ErrorAction SilentlyContinue
+
+# What the tools print goes to the console, so that the path of the installer
+# is all this script returns.
 Invoke-Tool {
     & (Join-Path $wix 'candle.exe') -nologo -arch x64 `
         "-dVersion=$Version" "-dBinaries=$binaries" "-dIcon=$icon" "-dLicense=$(Join-Path $root 'LICENSE')" `
         -out $object (Join-Path $root 'installer\mondeck.wxs')
-}
+} | Out-Host
 # Warning 1076 is the validator noting that a package of the same version
 # replaces the installed one, which is intended; see MajorUpgrade.
-Invoke-Tool { & (Join-Path $wix 'light.exe') -nologo -sw1076 -out $installer $object }
+Invoke-Tool { & (Join-Path $wix 'light.exe') -nologo -sw1076 -out $installer $object } | Out-Host
 Remove-Item $object, ([System.IO.Path]::ChangeExtension($installer, '.wixpdb')) -ErrorAction SilentlyContinue
 
 $installer

@@ -101,6 +101,9 @@ enum ConfigCommand {
 
 fn main() -> std::process::ExitCode {
     process::load_libraries_from_system_only();
+    if process::is_elevated() {
+        process::restore_system_locations();
+    }
     match run(Cli::parse()) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

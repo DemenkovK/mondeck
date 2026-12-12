@@ -310,7 +310,11 @@ The tests need no monitor: the engine is tested against the simulated one in
 saves the pictures to `target\tmp\flyout-*.png`; CI keeps them with every run.
 
 For a detailed log, set the environment variable `MONDECK_DEBUG`; the log is
-`%LOCALAPPDATA%\mondeck\mondeck.log`.
+`%LOCALAPPDATA%\mondeck\mondeck.log`. A copy that runs as administrator logs
+to `mondeck.log` in its own folder instead, and does not create the
+configuration file: the folders of the user are open to every program the
+user runs, and nothing written with administrator rights should be theirs to
+redirect.
 
 The installer is built with [WiX Toolset](https://wixtoolset.org) 3.14 from
 `installer\mondeck.wxs`:

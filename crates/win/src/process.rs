@@ -9,14 +9,20 @@ use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
+use windows_sys::Win32::System::Environment::SetEnvironmentVariableW;
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesCommon,
+    FOLDERID_ProgramFilesCommonX86, FOLDERID_ProgramFilesX86,
+};
 
-use crate::util::from_wide_pointer;
+use crate::system::{known_folder, windows_directory};
+use crate::util::{from_wide_pointer, wide};
 
 /// True when the process runs with administrator rights.
 pub fn is_elevated() -> bool {
@@ -122,9 +128,78 @@ pub fn load_libraries_from_system_only() {
     unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
 }
 
+/// Sets the environment variables that name the folders of Windows to what
+/// Windows itself says they are.
+///
+/// A user can override these variables for their own processes, and a
+/// process that is started for the user with administrator rights inherits
+/// the overrides. Whatever then expands such a variable to find a file, as
+/// the loading of system components does, would look where the user, or
+/// another program of the user, pointed. Call this first thing in a process
+/// that runs with administrator rights.
+pub fn restore_system_locations() {
+    let windows = windows_directory();
+    let folders = [
+        (Some(windows), &["SystemRoot", "windir"][..]),
+        (
+            known_folder(&FOLDERID_ProgramFiles),
+            &["ProgramFiles", "ProgramW6432"][..],
+        ),
+        (
+            known_folder(&FOLDERID_ProgramFilesCommon),
+            &["CommonProgramFiles", "CommonProgramW6432"][..],
+        ),
+        (
+            known_folder(&FOLDERID_ProgramFilesX86),
+            &["ProgramFiles(x86)"][..],
+        ),
+        (
+            known_folder(&FOLDERID_ProgramFilesCommonX86),
+            &["CommonProgramFiles(x86)"][..],
+        ),
+        (
+            known_folder(&FOLDERID_ProgramData),
+            &["ProgramData", "ALLUSERSPROFILE"][..],
+        ),
+    ];
+    for (folder, variables) in folders {
+        // A folder Windows cannot name is left as it is; an empty one would
+        // only happen with a broken system.
+        let Some(folder) = folder.filter(|folder| folder.is_absolute()) else {
+            continue;
+        };
+        let value = wide(&folder.to_string_lossy());
+        for variable in variables {
+            let name = wide(variable);
+            // SAFETY: both strings are NUL-terminated and outlive the call.
+            unsafe { SetEnvironmentVariableW(name.as_ptr(), value.as_ptr()) };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_locations_are_put_back() {
+        // A variable that nothing in these tests depends on stands in for
+        // one that was overridden: programs started by other tests at the
+        // same moment inherit the environment.
+        let decoy = r"C:\decoy";
+        // SAFETY: both strings are NUL-terminated and outlive the call.
+        unsafe {
+            SetEnvironmentVariableW(wide("CommonProgramW6432").as_ptr(), wide(decoy).as_ptr())
+        };
+        restore_system_locations();
+
+        let restored = std::env::var_os("CommonProgramW6432").expect("set");
+        assert_ne!(restored, decoy);
+        assert!(std::path::Path::new(&restored).is_dir());
+        let truth = windows_directory();
+        assert_eq!(std::env::var_os("windir"), Some(truth.clone().into()));
+        assert_eq!(std::env::var_os("SystemRoot"), Some(truth.into()));
+    }
 
     #[test]
     fn elevation_can_be_queried() {

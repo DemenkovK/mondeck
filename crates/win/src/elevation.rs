@@ -17,23 +17,22 @@
 
 use std::io;
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
-use std::ptr::{null, null_mut};
+use std::ptr::null;
 
 use windows_sys::Win32::Foundation::CloseHandle;
-use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_ProgramFiles, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
-    SHELLEXECUTEINFOW, SHGetKnownFolderPath, ShellExecuteExW,
+    SHELLEXECUTEINFOW, ShellExecuteExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows_sys::w;
 
 use crate::process;
-use crate::system::system_program;
-use crate::util::{from_wide_pointer, wide};
+use crate::system::{known_folder, system_program};
+use crate::util::wide;
 
 /// Name of the scheduled task.
 pub const TASK_NAME: &str = "mondeck";
@@ -53,6 +52,9 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct TaskFacts {
     enabled: bool,
+    /// Whether the task asks for the highest privileges of its user. A task
+    /// of the same name without them would start the program as it is.
+    highest: bool,
     /// Security identifier of the user the task runs as.
     user: String,
     /// The program the task starts.
@@ -62,7 +64,7 @@ struct TaskFacts {
 /// Whether the program at this path may be given the task: only when it is
 /// installed where ordinary users cannot replace it.
 pub fn is_available(executable: &Path) -> bool {
-    program_files().is_some_and(|directory| is_inside(executable, &directory))
+    known_folder(&FOLDERID_ProgramFiles).is_some_and(|directory| is_inside(executable, &directory))
 }
 
 /// Whether a start of this program by the current user is handed over to the
@@ -85,6 +87,7 @@ pub fn is_registered(executable: &Path) -> bool {
         return false;
     };
     facts.enabled
+        && facts.highest
         && facts.user.eq_ignore_ascii_case(&user)
         && facts
             .command
@@ -170,31 +173,16 @@ pub fn run_elevated(executable: &Path, arguments: &str) -> io::Result<u32> {
     let mut code = 0u32;
     // SAFETY: the handle was just returned to us, is waited on and queried
     // while open, and closed exactly once.
-    let known = unsafe {
+    unsafe {
         WaitForSingleObject(child, INFINITE);
-        let known = GetExitCodeProcess(child, &mut code) != 0;
+        let outcome = if GetExitCodeProcess(child, &mut code) != 0 {
+            Ok(code)
+        } else {
+            Err(io::Error::last_os_error())
+        };
         CloseHandle(child);
-        known
-    };
-    if known {
-        Ok(code)
-    } else {
-        Err(io::Error::last_os_error())
+        outcome
     }
-}
-
-/// The `Program Files` directory of this computer, as Windows knows it.
-fn program_files() -> Option<PathBuf> {
-    let mut path = null_mut();
-    // SAFETY: the folder identifier is a constant, a null token asks for the
-    // current user, and `path` receives a string that is freed below.
-    let result = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, null_mut(), &mut path) };
-    // SAFETY: on success `path` is a NUL-terminated string; in either case
-    // the documentation asks for it to be freed, and null is accepted.
-    let directory = (result >= 0 && !path.is_null()).then(|| unsafe { from_wide_pointer(path) });
-    // SAFETY: see above; the pointer is not used after this.
-    unsafe { CoTaskMemFree(path.cast()) };
-    directory.map(PathBuf::from)
 }
 
 /// Whether `path` lies inside `directory`, without regard to case.
@@ -320,6 +308,8 @@ fn parse_task(xml: &str) -> TaskFacts {
     TaskFacts {
         enabled: element(settings, "Enabled")
             .is_none_or(|value| !value.eq_ignore_ascii_case("false")),
+        highest: element(xml, "RunLevel")
+            .is_some_and(|value| value.eq_ignore_ascii_case("HighestAvailable")),
         user: element(xml, "UserId").map(unescape_xml).unwrap_or_default(),
         command: element(xml, "Command")
             .map(unescape_xml)
@@ -374,6 +364,7 @@ mod tests {
             facts,
             TaskFacts {
                 enabled: true,
+                highest: true,
                 user: USER.to_owned(),
                 command: PROGRAM.to_owned(),
             }
@@ -396,6 +387,7 @@ mod tests {
             parse_task(QUERIED),
             TaskFacts {
                 enabled: true,
+                highest: true,
                 user: USER.to_owned(),
                 command: PROGRAM.to_owned(),
             }
@@ -414,6 +406,18 @@ mod tests {
         assert!(parse_task(&task("<Hidden>false</Hidden>")).enabled);
         assert!(!parse_task(&task("<Enabled>false</Enabled>")).enabled);
         assert!(!parse_task(&task("\r\n    <Enabled> false </Enabled>\r\n")).enabled);
+    }
+
+    #[test]
+    fn task_without_the_highest_privileges_is_told_apart() {
+        // Any user can register a task of this name that runs as they do.
+        let ordinary =
+            task_xml(Path::new(PROGRAM), USER).replace("HighestAvailable", "LeastPrivilege");
+        assert!(!parse_task(&ordinary).highest);
+        // The default, which the task scheduler leaves out when asked.
+        let silent = QUERIED.replace("<RunLevel>HighestAvailable</RunLevel>", "");
+        assert!(!parse_task(&silent).highest);
+        assert!(parse_task(&silent).enabled);
     }
 
     #[test]
@@ -456,9 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn program_files_is_known_and_a_build_is_not_inside() {
-        let directory = program_files().expect("Windows knows the directory");
-        assert!(directory.is_dir(), "{}", directory.display());
+    fn a_build_is_not_offered_the_arrangement() {
         // Tests run from the build directory, which is not a place where the
         // arrangement may be offered.
         let test_program = std::env::current_exe().expect("a path");

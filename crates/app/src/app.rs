@@ -72,9 +72,10 @@ const SETTLE_TIMEOUT: Duration = Duration::from_millis(400);
 /// How long `--quit` waits for the running copy to be gone.
 const QUIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long a start that handed over to the scheduled task waits for the
-/// copy that task starts, to pass on the request to show the flyout.
+/// How long a start that hands over to the scheduled task waits for the copy
+/// that task starts, and how often it repeats the request meanwhile.
 const HANDOVER_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDOVER_RETRY: Duration = Duration::from_secs(3);
 
 /// When to read the monitors again after a switch was thrown. A monitor
 /// answers nothing sensible for several seconds while it moves its USB port,
@@ -166,6 +167,9 @@ fn post(action: impl FnOnce(&mut App) + Send + 'static) {
 /// is running in the notification area.
 pub fn run() -> ExitCode {
     process::load_libraries_from_system_only();
+    if process::is_elevated() {
+        process::restore_system_locations();
+    }
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match startup::parse(&arguments) {
         Ok(Mode::Run(options)) => run_application(options),
@@ -197,7 +201,7 @@ fn exit_code(result: io::Result<()>) -> ExitCode {
 /// The part of switching "Run as administrator" that needs the rights: this
 /// program, started again with them, registers or removes the task.
 fn change_elevation(enable: bool, asked_by: Option<&str>) -> ExitCode {
-    logger::init(&settings::log_path());
+    logger::init(&log_path());
     // With an account of its own, the one who gave consent is not the one
     // who asked, and a task for the former would start nothing for the
     // latter.
@@ -238,21 +242,25 @@ fn run_application(options: RunOptions) -> ExitCode {
 
     // With "Run as administrator" on, the scheduled task starts the copy
     // that stays, and this one only brought the request.
-    if !options.from_task
+    let hand_over = !options.from_task
         && !process::is_elevated()
-        && executable.as_deref().is_some_and(elevation::is_registered)
-        && elevation::start().is_ok()
-    {
+        && executable.as_deref().is_some_and(elevation::is_registered);
+    if hand_over && handed_over() {
         if options.show {
-            show_when_running();
+            window::request_show(OWNER_CLASS);
         }
         return ExitCode::SUCCESS;
     }
 
     let Some(instance) = SingleInstance::acquire("mondeck") else {
+        // Another start got here first and has no window yet, or the copy
+        // that had one is on its way out.
+        if options.show {
+            show_when_running();
+        }
         return ExitCode::SUCCESS;
     };
-    logger::init(&settings::log_path());
+    logger::init(&log_path());
     std::panic::set_hook(Box::new(|panic| {
         // Half an application is worse than none: its icon would stay in the
         // notification area and do nothing.
@@ -261,14 +269,23 @@ fn run_application(options: RunOptions) -> ExitCode {
         std::process::exit(101);
     }));
     log::info!(
-        "mondeck {} starting{}",
+        "mondeck {} starting{}{}",
         env!("CARGO_PKG_VERSION"),
         if process::is_elevated() {
             " with administrator rights"
         } else {
             ""
+        },
+        if options.from_task {
+            ", by the scheduled task"
+        } else {
+            ""
         }
     );
+    if hand_over {
+        // Better without the rights than not at all.
+        log::warn!("the scheduled task did not bring the program up; running without it");
+    }
     if let Some(executable) = &executable
         && let Err(error) = autostart::follow(executable)
     {
@@ -302,8 +319,43 @@ fn run_application(options: RunOptions) -> ExitCode {
     outcome
 }
 
-/// Waits for the copy that the scheduled task starts, and asks it to show
-/// its flyout.
+/// Where this process logs. A copy with administrator rights does not write
+/// into the user's folders: other programs of the user control those and
+/// could make the file land somewhere else. It logs next to the program,
+/// where only administrators can write.
+fn log_path() -> PathBuf {
+    if process::is_elevated()
+        && let Ok(executable) = std::env::current_exe()
+    {
+        return executable.with_file_name("mondeck.log");
+    }
+    settings::log_path()
+}
+
+/// Has the scheduled task start the program and waits until that copy is
+/// there. The task scheduler accepts requests it then drops, such as one
+/// that arrives while the copy it started before is still on its way out,
+/// so the request is repeated. Returns false when no copy came up.
+fn handed_over() -> bool {
+    let deadline = Instant::now() + HANDOVER_TIMEOUT;
+    let mut asked: Option<Instant> = None;
+    while Instant::now() < deadline {
+        if window::is_running(OWNER_CLASS) {
+            return true;
+        }
+        if asked.is_none_or(|at| at.elapsed() >= HANDOVER_RETRY) {
+            if elevation::start().is_err() {
+                return false;
+            }
+            asked = Some(Instant::now());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// Waits for a copy that is about to be there, and asks it to show its
+/// flyout.
 fn show_when_running() {
     let deadline = Instant::now() + HANDOVER_TIMEOUT;
     while Instant::now() < deadline {
