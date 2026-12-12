@@ -270,8 +270,9 @@ Found on an LG 38WR85QC. Other LG monitors are reported to behave alike.
 - VCP code `0xD7`, from the standard address: `1` is off, `5` splits the
   screen into two halves, `3` into two thirds and a third. The code reads
   back the value that is set. This monitor ignored every other value that
-  was tried (`0`, `2`, `4`, `6` to `12`, `16`, `17`, `32`), so it has no
-  further layouts to switch to this way, and no picture in picture.
+  was tried (`0`, `2`, `4`, `6` to `12`, `16`, `17`, `32`). Its menu also
+  has picture in picture, which this code does not reach; no command for it
+  was looked for.
 - Which input fills the second part is a setting of its own in the monitor's
   menu. Set it there once; the monitor keeps it. No command for it is known.
 - Switching the main input to the one that fills the second part swaps the
