@@ -19,6 +19,48 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  # Checks that need no build: quick, and on every file of the repository.
+  lint:
+    name: Files and secrets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The whole history: a secret that was committed once stays
+          # readable in the old commits, whatever came after.
+          fetch-depth: 0
+
+      # Fixed versions, checked against the checksums their makers publish.
+      - name: Install the checkers
+        run: |
+          gitleaks=https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          gitleaks_sha256=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+          checker=https://github.com/editorconfig-checker/editorconfig-checker/releases/download/v4.0.2/editorconfig-checker-linux-amd64.tar.gz
+          checker_sha256=44efaef3ed14c6ab52eb87481d78e5e5c204796dccf26e2f4598a61ba17f8003
+
+          fetch() {
+            curl --fail --silent --show-error --location --output "$RUNNER_TEMP/$2" "$1"
+            echo "$3  $RUNNER_TEMP/$2" | sha256sum --check --quiet
+          }
+          fetch "$gitleaks" gitleaks.tar.gz "$gitleaks_sha256"
+          fetch "$checker" editorconfig-checker.tar.gz "$checker_sha256"
+
+          tools="$RUNNER_TEMP/tools"
+          mkdir "$tools"
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$tools" gitleaks
+          tar -xzf "$RUNNER_TEMP/editorconfig-checker.tar.gz" -C "$tools" --strip-components=1 bin/editorconfig-checker-linux-amd64
+          echo "$tools" >> "$GITHUB_PATH"
+
+      # Encoding, line endings, trailing whitespace, final newlines and tabs,
+      # as .editorconfig asks. The width of the indentation is left out:
+      # continuation lines are aligned, which is no multiple of anything.
+      - name: Formatting of all files
+        run: editorconfig-checker-linux-amd64 -disable-indent-size -format github-actions
+
+      # Tokens, keys and passwords, in every commit.
+      - name: Secrets
+        run: gitleaks git --redact --no-banner --verbose .
+
   build:
     name: Check, test, build
     runs-on: windows-latest
@@ -87,7 +129,7 @@ jobs:
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [lint, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -102,8 +144,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
-          # The installer, and the bare programs for use without installing.
-          archive="mondeck-${GITHUB_REF_NAME#v}-x64-portable.zip"
-          zip -j "$archive" release/mondeck.exe release/mondeckctl.exe
+          version="${GITHUB_REF_NAME#v}"
+          installer="installer/mondeck-$version-x64.msi"
+          # The tag and the version in Cargo.toml must name the same release.
+          test -f "$installer" || { echo "no $installer: is the tag the version in Cargo.toml?"; ls -R; exit 1; }
+          # The bare programs, for use without installing.
+          archive="mondeck-$version-x64-portable.zip"
+          zip --junk-paths "$archive" release/mondeck.exe release/mondeckctl.exe
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --title "$GITHUB_REF_NAME" --generate-notes installer/mondeck-*-x64.msi "$archive"
+            --title "$GITHUB_REF_NAME" --generate-notes "$installer" "$archive"

@@ -325,6 +325,10 @@ runner and checks what each step leaves behind (`installer\test.ps1`). A tag
 `vX.Y.Z`, matching the version in `Cargo.toml`, publishes a release with the
 installer and the zip file.
 
+CI also holds every file to `.editorconfig` (encoding, line endings, trailing
+whitespace, final newline) and searches the whole history for tokens, keys and
+passwords with [gitleaks](https://github.com/gitleaks/gitleaks).
+
 ## License
 
 mondeck is released under the [MIT License](LICENSE).
