@@ -19,6 +19,7 @@ use mondeck_core::worker::{Command, Event};
 use mondeck_win::hotkeys::HotkeyManager;
 use mondeck_win::instance::SingleInstance;
 use mondeck_win::screen::Screen;
+use mondeck_win::window::OwnerEvent;
 use mondeck_win::{autostart, screen, settings, shell, theme, window};
 use slint::winit_030::winit::event::WindowEvent;
 use slint::winit_030::winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
@@ -38,9 +39,10 @@ const MARGIN: f32 = 12.0;
 /// this time after hiding, a click therefore must not open it again.
 const REOPEN_GUARD: Duration = Duration::from_millis(300);
 
-/// When to ask again, after start, monitors that have not sent their
-/// capabilities. A monitor may still be waking up when the session starts.
-const STARTUP_REPROBES: [Duration; 3] = [
+/// When to ask again monitors that have not sent their capabilities, counted
+/// from the start of the program or from a display change. A monitor that
+/// was just connected or switched to this computer may need a moment.
+const SETTLE_REPROBES: [Duration; 3] = [
     Duration::from_secs(2),
     Duration::from_secs(6),
     Duration::from_secs(15),
@@ -97,7 +99,9 @@ struct App {
     hidden_at: Option<Instant>,
     /// Whether the notice outlives the flyout being hidden.
     notice_stays: bool,
-    startup_reprobes: usize,
+    /// How many of [`SETTLE_REPROBES`] have been used since the last start or
+    /// display change.
+    settle_reprobes: usize,
     last_reprobe: Instant,
 }
 
@@ -160,9 +164,10 @@ pub fn run() -> ExitCode {
 }
 
 fn start() -> Result<(), Box<dyn std::error::Error>> {
-    // Closing the owner window is the request to exit: from `--quit`, from
-    // `taskkill`, or from Windows at the end of the session.
-    let owner = window::create_owner(OWNER_CLASS, quit)?;
+    let owner = window::create_owner(OWNER_CLASS, |event| match event {
+        OwnerEvent::CloseRequested => quit(),
+        OwnerEvent::DisplayChanged => post(App::on_display_change),
+    })?;
     slint::BackendSelector::new()
         .backend_name("winit".to_owned())
         .renderer_name("software".to_owned())
@@ -215,7 +220,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
         screen: None,
         hidden_at: None,
         notice_stays: false,
-        startup_reprobes: 0,
+        settle_reprobes: 0,
         last_reprobe: Instant::now(),
     };
     app.register_hotkeys(&config);
@@ -416,14 +421,23 @@ impl App {
         }
     }
 
+    /// A monitor came or went. That is also what switching the monitor to
+    /// this computer's input looks like, so without this the hotkeys would
+    /// keep acting on whatever was connected when the flyout was last open.
+    fn on_display_change(&mut self) {
+        self.settle_reprobes = 0;
+        self.request_refresh(true, true);
+    }
+
     /// Asks monitors that have not sent their capabilities again: a few times
-    /// soon after start, later only now and then while the flyout is open.
+    /// soon after start or a display change, later only now and then while
+    /// the flyout is open.
     fn reprobe_if_due(&mut self, guessed: bool, silent: bool) {
         if !guessed && !silent {
             return;
         }
-        if let Some(&delay) = STARTUP_REPROBES.get(self.startup_reprobes) {
-            self.startup_reprobes += 1;
+        if let Some(&delay) = SETTLE_REPROBES.get(self.settle_reprobes) {
+            self.settle_reprobes += 1;
             slint::Timer::single_shot(delay, || with_app(|app| app.request_refresh(true, true)));
             return;
         }

@@ -8,13 +8,23 @@ use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, FindWindowW, GWLP_USERDATA, GetWindowLongPtrW, PostMessageW,
-    RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, WM_CLOSE, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, WM_CLOSE, WM_DISPLAYCHANGE, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::util::{last_error, wide};
 
-type CloseHandler = Box<dyn Fn()>;
+/// What the owner window hears from Windows on behalf of the application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerEvent {
+    /// Something asked the application to exit: [`request_close`],
+    /// `taskkill`, or Windows itself.
+    CloseRequested,
+    /// A monitor was connected, disconnected or reconfigured.
+    DisplayChanged,
+}
+
+type OwnerHandler = Box<dyn Fn(OwnerEvent)>;
 
 /// Creates an invisible top-level window of the given class and returns its
 /// handle. It serves two purposes.
@@ -22,13 +32,14 @@ type CloseHandler = Box<dyn Fn()>;
 /// A window owned by it gets no taskbar button and stays out of Alt+Tab,
 /// which is what a flyout wants.
 ///
-/// It also stands for the application towards the outside: asking it to
-/// close, as [`request_close`] and `taskkill` do, calls `on_close` instead of
-/// destroying it. That is how a running instance is told to exit cleanly.
+/// It also stands for the application towards the outside. Windows tells
+/// every top-level window about display changes, and asking this one to
+/// close does not destroy it: both are reported to `handler` as an
+/// [`OwnerEvent`].
 ///
 /// The window and the handler live until the calling thread exits. The
 /// handler runs on that thread, from its message loop.
-pub fn create_owner(class_name: &str, on_close: impl Fn() + 'static) -> io::Result<isize> {
+pub fn create_owner(class_name: &str, handler: impl Fn(OwnerEvent) + 'static) -> io::Result<isize> {
     let class_name = wide(class_name);
     // SAFETY: a null name asks for the handle of the current executable.
     let instance = unsafe { GetModuleHandleW(null()) };
@@ -66,7 +77,7 @@ pub fn create_owner(class_name: &str, on_close: impl Fn() + 'static) -> io::Resu
 
     // Leaked on purpose: the window keeps the pointer for as long as it
     // exists, which is until the thread ends.
-    let handler: *mut CloseHandler = Box::into_raw(Box::new(Box::new(on_close)));
+    let handler: *mut OwnerHandler = Box::into_raw(Box::new(Box::new(handler)));
     // SAFETY: the window is valid and the pointer is never freed.
     unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, handler as isize) };
     Ok(window as isize)
@@ -78,14 +89,21 @@ unsafe extern "system" fn owner_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if message == WM_CLOSE {
+    let event = match message {
+        WM_CLOSE => Some(OwnerEvent::CloseRequested),
+        WM_DISPLAYCHANGE => Some(OwnerEvent::DisplayChanged),
+        _ => None,
+    };
+    if let Some(event) = event {
         // SAFETY: the user data is either zero or the handler pointer stored
         // by `create_owner`, which is never freed.
         let handler =
-            unsafe { (GetWindowLongPtrW(window, GWLP_USERDATA) as *const CloseHandler).as_ref() };
+            unsafe { (GetWindowLongPtrW(window, GWLP_USERDATA) as *const OwnerHandler).as_ref() };
         if let Some(handler) = handler {
-            handler();
+            handler(event);
         }
+    }
+    if message == WM_CLOSE {
         // Not passed on: the default would destroy the window and, with it,
         // the windows it owns.
         return 0;
@@ -136,7 +154,7 @@ pub fn set_cloaked(window: isize, cloaked: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -152,17 +170,28 @@ mod tests {
     }
 
     #[test]
-    fn closing_the_owner_calls_the_handler_and_keeps_the_window() {
-        let closed = Rc::new(Cell::new(0));
-        let counter = closed.clone();
-        let window =
-            create_owner(&class("close"), move || counter.set(counter.get() + 1)).expect("window");
+    fn closing_the_owner_is_reported_and_keeps_the_window() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let log = events.clone();
+        let window = create_owner(&class("close"), move |event| log.borrow_mut().push(event))
+            .expect("window");
         // SAFETY: the window belongs to this thread; sending calls its
         // procedure directly.
         unsafe { SendMessageW(window as HWND, WM_CLOSE, 0, 0) };
-        assert_eq!(closed.get(), 1);
+        assert_eq!(*events.borrow(), [OwnerEvent::CloseRequested]);
         // SAFETY: IsWindow accepts any value.
         assert_ne!(unsafe { IsWindow(window as HWND) }, 0);
+    }
+
+    #[test]
+    fn display_changes_are_reported() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let log = events.clone();
+        let window = create_owner(&class("display"), move |event| log.borrow_mut().push(event))
+            .expect("window");
+        // SAFETY: as above. The parameters of the message are not looked at.
+        unsafe { SendMessageW(window as HWND, WM_DISPLAYCHANGE, 32, 0) };
+        assert_eq!(*events.borrow(), [OwnerEvent::DisplayChanged]);
     }
 
     #[test]
@@ -170,7 +199,10 @@ mod tests {
         let closed = Rc::new(Cell::new(false));
         let flag = closed.clone();
         let name = class("request");
-        create_owner(&name, move || flag.set(true)).expect("window");
+        create_owner(&name, move |event| {
+            flag.set(event == OwnerEvent::CloseRequested)
+        })
+        .expect("window");
 
         assert!(request_close(&name));
         // The request is posted; deliver what is waiting for this thread.
@@ -192,13 +224,13 @@ mod tests {
     #[test]
     fn two_owners_of_one_class_can_exist() {
         let name = class("twice");
-        assert_ne!(create_owner(&name, || {}).expect("window"), 0);
-        assert_ne!(create_owner(&name, || {}).expect("window"), 0);
+        assert_ne!(create_owner(&name, |_| {}).expect("window"), 0);
+        assert_ne!(create_owner(&name, |_| {}).expect("window"), 0);
     }
 
     #[test]
     fn window_can_be_cloaked_and_revealed() {
-        let window = create_owner(&class("cloak"), || {}).expect("window");
+        let window = create_owner(&class("cloak"), |_| {}).expect("window");
         assert!(set_cloaked(window, true));
         assert!(set_cloaked(window, false));
         assert!(!set_cloaked(0, true));

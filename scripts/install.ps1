@@ -10,6 +10,16 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+# Runs a program and fails on a non-zero exit code. Programs such as cargo
+# report progress on the error stream, which Windows PowerShell would treat
+# as a failure under the 'Stop' preference.
+function Invoke-Tool([scriptblock]$Command) {
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & $Command } finally { $ErrorActionPreference = $previous }
+    if ($LASTEXITCODE -ne 0) { throw "failed with exit code ${LASTEXITCODE}: $Command" }
+}
+
 $root = Split-Path $PSScriptRoot -Parent
 $target = Join-Path $env:LOCALAPPDATA 'Programs\mondeck'
 $staging = Join-Path ([System.IO.Path]::GetTempPath()) "mondeck-install-$PID"
@@ -17,13 +27,11 @@ New-Item -ItemType Directory -Force $staging | Out-Null
 
 try {
     if ($Release) {
-        gh release download --repo $Repository --pattern '*windows-x64.zip' --dir $staging
-        if ($LASTEXITCODE -ne 0) { throw 'gh release download failed' }
+        Invoke-Tool { gh release download --repo $Repository --pattern '*windows-x64.zip' --dir $staging }
         $archive = Get-ChildItem $staging -Filter '*.zip' | Select-Object -First 1
         Expand-Archive $archive.FullName -DestinationPath $staging
     } else {
-        cargo build --release --locked --manifest-path (Join-Path $root 'Cargo.toml')
-        if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+        Invoke-Tool { cargo build --release --locked --manifest-path (Join-Path $root 'Cargo.toml') }
         Copy-Item (Join-Path $root 'target\release\mondeck.exe'), (Join-Path $root 'target\release\mondeckctl.exe') $staging
     }
 
