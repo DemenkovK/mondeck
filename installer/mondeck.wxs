@@ -1,0 +1,160 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The installer of mondeck, for WiX Toolset 3.14. It is built by
+  scripts\build-installer.ps1, which passes the variables used below:
+  Version, Binaries, Icon and License.
+
+  The package installs for all users and has no dialogs: there is nothing to
+  choose. It copies the programs, adds the Start menu entry and puts the
+  command line tool on the search path. What is a matter of the user's taste
+  is left to the program, which the installer runs for the purpose; its
+  arguments are described in crates\app\src\startup.rs.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="mondeck"
+           Language="1033"
+           Version="$(var.Version)"
+           Manufacturer="DemenkovK"
+           UpgradeCode="C3E5D499-C619-4876-A55F-EB313FF18ED7">
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Description="mondeck $(var.Version)"
+             Comments="Monitor controls in the notification area" />
+
+    <!--
+      A newer package replaces the installed one, and so does a rebuilt
+      package of the same version, which would otherwise install next to it.
+    -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of mondeck is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="mondeck.ico" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="mondeck.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/DemenkovK/mondeck" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/DemenkovK/mondeck#readme" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="mondeck">
+          <Component Id="Program" Guid="*">
+            <File Id="mondeck.exe" Source="$(var.Binaries)\mondeck.exe" KeyPath="yes" />
+          </Component>
+
+          <Component Id="CommandLineTool" Guid="*">
+            <File Id="mondeckctl.exe" Source="$(var.Binaries)\mondeckctl.exe" KeyPath="yes" />
+            <!-- So that mondeckctl is found from any terminal. -->
+            <Environment Id="SearchPath"
+                         Name="PATH"
+                         Value="[INSTALLFOLDER]"
+                         Part="last"
+                         Action="set"
+                         System="yes"
+                         Permanent="no" />
+          </Component>
+
+          <Component Id="License" Guid="*">
+            <File Id="LICENSE.txt" Name="LICENSE.txt" Source="$(var.License)" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+
+      <Directory Id="ProgramMenuFolder">
+        <!--
+          Opens the panel, also when the program is running already. A
+          component that only holds a shortcut needs a registry value of the
+          user as its key path; that is all the value is for.
+        -->
+        <Component Id="StartMenuEntry" Guid="EFF3C315-056F-4128-91E8-081CCFB7D67A">
+          <Shortcut Id="StartMenuShortcut"
+                    Name="mondeck"
+                    Description="Monitor controls in the notification area"
+                    Target="[INSTALLFOLDER]mondeck.exe"
+                    Arguments="--show"
+                    WorkingDirectory="INSTALLFOLDER" />
+          <RegistryValue Root="HKCU"
+                         Key="Software\mondeck"
+                         Name="StartMenuEntry"
+                         Type="integer"
+                         Value="1"
+                         KeyPath="yes" />
+        </Component>
+      </Directory>
+    </Directory>
+
+    <Feature Id="Complete" Title="mondeck" Level="1">
+      <ComponentRef Id="Program" />
+      <ComponentRef Id="CommandLineTool" />
+      <ComponentRef Id="License" />
+      <ComponentRef Id="StartMenuEntry" />
+    </Feature>
+
+    <!--
+      The running copy leaves before Windows checks which files are in use.
+      It is the installed program that is asked, so this is for updates,
+      repairs and removal.
+    -->
+    <CustomAction Id="StopRunningCopy"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]mondeck.exe&quot; --quit"
+                  Execute="immediate"
+                  Return="ignore" />
+
+    <!--
+      A program for the notification area is expected to be there after the
+      next logon. That is switched on once, for the user who installs, and is
+      theirs to switch off in the menu of the icon; an update leaves it alone.
+    -->
+    <CustomAction Id="EnableAutostart"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]mondeck.exe&quot; --autostart on"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
+
+    <!-- Removal takes along what the program registered for the user... -->
+    <CustomAction Id="DisableAutostart"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]mondeck.exe&quot; --autostart off"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
+
+    <!--
+      ...and the scheduled task behind "Run as administrator", which only an
+      administrator can remove: this one runs with the installer's rights.
+    -->
+    <CustomAction Id="RemoveElevationTask"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]mondeck.exe&quot; --remove-task"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <!--
+      Started with the rights of the user, not of the installer, and left
+      running. Not when nobody is watching: an unattended installation shows
+      nothing, and the program follows at the next logon.
+    -->
+    <CustomAction Id="StartProgram"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]mondeck.exe&quot; --show"
+                  Execute="immediate"
+                  Return="asyncNoWait" />
+
+    <InstallExecuteSequence>
+      <Custom Action="StopRunningCopy" Before="InstallValidate">Installed OR WIX_UPGRADE_DETECTED</Custom>
+      <!--
+        UPGRADINGPRODUCTCODE is set while an update removes the old version;
+        the user's choices must outlive that.
+      -->
+      <Custom Action="DisableAutostart" After="InstallInitialize">(REMOVE="ALL") AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="RemoveElevationTask" After="DisableAutostart">(REMOVE="ALL") AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="EnableAutostart" After="InstallFiles">NOT Installed AND NOT WIX_UPGRADE_DETECTED</Custom>
+      <Custom Action="StartProgram" After="InstallFinalize"><![CDATA[NOT (REMOVE="ALL") AND UILevel > 2]]></Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>

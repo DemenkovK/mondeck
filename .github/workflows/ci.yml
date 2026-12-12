@@ -52,6 +52,21 @@ jobs:
       - name: Build release
         run: cargo build --workspace --release --locked
 
+      # WiX Toolset 3.14 is part of the runner image.
+      - name: Build the installer
+        run: |
+          ./scripts/build-installer.ps1 -SkipBuild
+          # A second package that counts as an update, for the test below.
+          ./scripts/build-installer.ps1 -SkipBuild -Version 99.0.0 -OutputDirectory target/installer-test
+
+      # Installs, updates and removes the program on this machine and checks
+      # what each step leaves behind.
+      - name: Test the installer
+        run: |
+          $installer = (Get-ChildItem target/installer -Filter 'mondeck-*-x64.msi').FullName
+          $update = (Get-ChildItem target/installer-test -Filter 'mondeck-*-x64.msi').FullName
+          ./installer/test.ps1 -Installer $installer -Update $update
+
       # The test suite renders the flyout to pictures; keep them, so that a
       # change to the interface can be looked at without building it.
       - uses: actions/upload-artifact@v7
@@ -66,6 +81,7 @@ jobs:
           path: |
             target/release/mondeck.exe
             target/release/mondeckctl.exe
+            target/installer/mondeck-*-x64.msi
           if-no-files-found: error
 
   release:
@@ -86,7 +102,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
-          archive="mondeck-${GITHUB_REF_NAME}-windows-x64.zip"
-          zip "$archive" mondeck.exe mondeckctl.exe
+          # The installer, and the bare programs for use without installing.
+          archive="mondeck-${GITHUB_REF_NAME#v}-x64-portable.zip"
+          zip -j "$archive" release/mondeck.exe release/mondeckctl.exe
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --title "$GITHUB_REF_NAME" --generate-notes "$archive"
+            --title "$GITHUB_REF_NAME" --generate-notes installer/mondeck-*-x64.msi "$archive"
