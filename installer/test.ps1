@@ -107,7 +107,14 @@ Check 'the task starts the program, and it stays' ([bool](Get-Process mondeck -E
 $lines = if (Test-Path $log) { @(Get-Content $log) } else { @('(no log was written)') }
 $lines | ForEach-Object { "        $_" }
 Check 'it runs with administrator rights' ([bool]($lines -match 'starting with administrator rights'))
-Check 'a second start leaves the first one alone' ((Invoke-Program '--show') -eq 0 -and @(Get-Process mondeck -ErrorAction SilentlyContinue).Count -eq 1)
+# A second start asks the running copy to open its panel and leaves.
+$first = @(Get-Process mondeck -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+$code = Invoke-Program '--show'
+Start-Sleep -Seconds 2
+$after = @(Get-Process mondeck -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+Check "a second start ends at once (code $code)" ($code -eq 0)
+Check "the first copy is still the only one (before: $first, after: $after)" ($after.Count -eq 1 -and $after[0] -eq $first[0])
+if (Test-Path $log) { Get-Content $log | Select-Object -Skip $lines.Count | ForEach-Object { "        $_" } }
 Check 'the running copy leaves when asked' ((Invoke-Program '--quit') -eq 0)
 Start-Sleep -Milliseconds 500
 Check 'no copy is left running' (-not (Get-Process mondeck -ErrorAction SilentlyContinue))
