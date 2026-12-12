@@ -45,7 +45,11 @@ try {
         $archive = Get-ChildItem $staging -Filter '*.zip' | Select-Object -First 1
         Expand-Archive $archive.FullName -DestinationPath $staging
     } else {
-        Invoke-Tool { cargo build --release --locked --manifest-path (Join-Path $root 'Cargo.toml') }
+        # rustup puts cargo into the user profile, but not always onto PATH.
+        $cargo = (Get-Command cargo -ErrorAction SilentlyContinue).Source
+        if (-not $cargo) { $cargo = Join-Path $env:USERPROFILE '.cargoin\cargo.exe' }
+        if (-not (Test-Path $cargo)) { throw 'cargo was not found. Install Rust, or use -Release.' }
+        Invoke-Tool { & $cargo build --release --locked --manifest-path (Join-Path $root 'Cargo.toml') }
         Copy-Item (Join-Path $root 'target\release\mondeck.exe'), (Join-Path $root 'target\release\mondeckctl.exe') $staging
     }
 
