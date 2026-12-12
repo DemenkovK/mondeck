@@ -203,8 +203,24 @@ pub struct Output {
     index: usize,
 }
 
+/// Whether two EDID blocks describe the same monitor: same maker, product,
+/// serial number and date of manufacture.
+///
+/// The rest of the block is left out on purpose. A monitor changes it when
+/// it changes what it offers, as the LG does for picture by picture, where
+/// it describes a screen of half the width; and over USB-C Windows keeps the
+/// block it read when the cable was plugged in.
+fn same_monitor(one: &[u8], other: &[u8]) -> bool {
+    const IDENTITY: std::ops::Range<usize> = 8..18;
+    match (one.get(IDENTITY), other.get(IDENTITY)) {
+        (Some(one), Some(other)) => one == other,
+        _ => false,
+    }
+}
+
 impl Output {
-    /// Finds the output whose monitor has this EDID.
+    /// Finds the output with the monitor that this EDID, as Windows has it,
+    /// belongs to.
     pub fn find(edid: &[u8]) -> Result<Self, String> {
         let wanted = edid
             .get(..EDID_BLOCK)
@@ -215,7 +231,10 @@ impl Output {
         let outputs = api.outputs();
         outputs
             .iter()
-            .position(|&output| api.edid(output).is_some_and(|found| found[..] == *wanted))
+            .position(|&output| {
+                api.edid(output)
+                    .is_some_and(|found| same_monitor(&found, wanted))
+            })
             .map(|index| Self {
                 handle: outputs[index],
                 index,
@@ -262,5 +281,53 @@ impl Output {
 
     pub fn describe(&self) -> String {
         format!("Intel graphics, output {}", self.index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The start of an EDID block: header, maker, product, serial number,
+    /// week and year, version, and the first of the bytes that describe the
+    /// screen.
+    fn block(product: [u8; 2], serial: [u8; 4], width_cm: u8) -> Vec<u8> {
+        let mut block = vec![0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
+        block.extend([0x1E, 0x6D]);
+        block.extend(product);
+        block.extend(serial);
+        block.extend([0x01, 0x22, 0x01, 0x04, 0xB5, width_cm, 0x25, 0x78]);
+        block.resize(EDID_BLOCK, 0);
+        block
+    }
+
+    #[test]
+    fn monitor_is_recognised_when_it_describes_another_screen() {
+        // Picture by picture: the same monitor says it is half as wide.
+        let whole = block([0xD4, 0x77], [1, 2, 3, 4], 0x58);
+        let half = block([0xD4, 0x77], [1, 2, 3, 4], 0x2C);
+        assert_ne!(whole, half);
+        assert!(same_monitor(&whole, &half));
+    }
+
+    #[test]
+    fn other_monitors_are_told_apart() {
+        let monitor = block([0xD4, 0x77], [1, 2, 3, 4], 0x58);
+        // A second one of the same model, and the same one on another input.
+        assert!(!same_monitor(
+            &monitor,
+            &block([0xD4, 0x77], [9, 2, 3, 4], 0x58)
+        ));
+        assert!(!same_monitor(
+            &monitor,
+            &block([0xD2, 0x77], [1, 2, 3, 4], 0x58)
+        ));
+    }
+
+    #[test]
+    fn incomplete_blocks_match_nothing() {
+        let monitor = block([0xD4, 0x77], [1, 2, 3, 4], 0x58);
+        assert!(!same_monitor(&monitor, &monitor[..10]));
+        assert!(!same_monitor(&[], &[]));
     }
 }

@@ -6,8 +6,8 @@
 # The monitor lists the standard input select (0x60) and reports a value for
 # it, but ignores writes to it. It switches on LG's own command instead: VCP
 # 0xF4 in a message sent from DDC source address 0x50. USB-C and HDMI 1 were
-# confirmed on the device; DP and HDMI 2 follow the numbering LG uses for
-# this command on its other models.
+# confirmed on the device; DP and HDMI 2 are as the ddcutil wiki reports them
+# for the 38BR85QC.
 #
 # The input cannot be read back, so each input names the hardware id under
 # which the monitor shows up on it.
@@ -66,9 +66,12 @@ options = [
 # address takes 1 (off), 5 (two halves) and 3 (two thirds and a third), and
 # reads back the one that is set. The monitor ignored 2 and 4.
 #
-# The monitor does not offer the computer a resolution that fits its part of
-# the screen. Until the resolution is changed in Windows, the picture keeps
-# its shape there, with unused space above and below.
+# Which input fills the second part is a setting of its own in the monitor's
+# menu, which the monitor keeps; no command for it is known.
+#
+# Over HDMI the monitor announces that it now describes a narrower screen,
+# and Windows changes the resolution. Over USB-C it does not announce it, so
+# the picture keeps its shape in its part, with unused space above and below.
 [[monitor.control]]
 id = "pbp"
 name = "PBP"

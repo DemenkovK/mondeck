@@ -239,7 +239,10 @@ Found on an LG 38WR85QC. Other LG monitors are reported to behave alike.
 - LG's own command switches: VCP code `0xF4`, sent from DDC source address
   `0x50` instead of the standard `0x51`. The values are `0x90` for HDMI 1,
   `0x91` for HDMI 2, `0xD0` for DisplayPort and `0xD1` for USB-C. The first and
-  the last were confirmed on the device; the other two follow LG's numbering.
+  the last were confirmed on the device; the other two are what the
+  [ddcutil wiki](https://github.com/rockowitz/ddcutil/wiki/Switching-input-source-on-LG-monitors)
+  reports for the 38BR85QC, the same monitor under its business name. That
+  page lists the values for many other LG models.
 - The same `0xF4` from the standard address is ignored, and the DDC interface
   of Windows cannot send from another one. So the command is written straight
   to the monitor's I2C bus through the library of the graphics card's maker:
@@ -266,10 +269,15 @@ Found on an LG 38WR85QC. Other LG monitors are reported to behave alike.
 - VCP code `0xD7`, from the standard address: `1` is off, `5` splits the
   screen into two halves, `3` into two thirds and a third. The code reads
   back the value that is set. This monitor ignored `2` and `4`.
-- Over USB-C the monitor keeps offering the computer the same resolutions as
-  before, none of which fits half the screen. The picture keeps its shape in
-  its part, with unused space above and below, until the resolution is
-  changed in Windows. For two thirds, `2560x1600` fits.
+- Which input fills the second part is a setting of its own in the monitor's
+  menu. Set it there once; the monitor keeps it. No command for it is known.
+- In this mode the monitor describes itself to each computer as a narrower
+  screen. Over HDMI it announces the change, and Windows switches to a
+  resolution that fits. Over USB-C it does not, and Windows keeps the old one
+  until the cable is plugged in again: the picture keeps its shape in its
+  part, with unused space above and below. For two thirds, `2560x1600` fits
+  and can be set by hand.
+- The command and its values come from the same ddcutil wiki page.
 
 The profile for this model is built in; there is nothing to configure.
 
