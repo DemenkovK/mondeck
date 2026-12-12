@@ -64,7 +64,8 @@ options = [
 
 # Picture by picture: two inputs side by side. VCP 0xD7 through the standard
 # address takes 1 (off), 5 (two halves) and 3 (two thirds and a third), and
-# reads back the one that is set. The monitor ignored 2 and 4.
+# reads back the one that is set. The monitor ignored every other value
+# that was tried.
 #
 # Which input fills the second part is a setting of its own in the monitor's
 # menu, which the monitor keeps; no command for it is known.
