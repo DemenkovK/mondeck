@@ -1,0 +1,17 @@
+[package]
+name = "mondeckctl"
+description = "Command line control of monitors over DDC/CI"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+mondeck-core.workspace = true
+mondeck-win.workspace = true
+anyhow.workspace = true
+log.workspace = true
+clap = { version = "4", features = ["derive"] }
+
+[lints]
+workspace = true

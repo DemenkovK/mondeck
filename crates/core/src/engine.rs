@@ -1,0 +1,506 @@
+//! Ties monitors, their capabilities and the configuration together.
+//!
+//! The engine owns the DDC devices. It does blocking I/O and is meant to live
+//! on its own thread in the tray application; the command line tool calls it
+//! directly.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use crate::action::WriteRequest;
+use crate::caps::Capabilities;
+use crate::config::Config;
+use crate::ddc::{Ddc, DdcError, RetryPolicy, retry};
+use crate::layout::{self, MonitorLayout};
+use crate::monitor::MonitorInfo;
+use crate::state::{self, MonitorState, Probe};
+
+/// Source of monitors: the operating system, or a mock in tests.
+pub trait Backend {
+    type Device: Ddc;
+
+    /// Lists the monitors that are part of the desktop right now. Devices
+    /// from an earlier call may stop working after a display change.
+    fn enumerate(&mut self) -> Vec<(MonitorInfo, Self::Device)>;
+}
+
+/// A monitor that answers over DDC/CI.
+#[derive(Debug)]
+pub struct Session<D> {
+    pub info: MonitorInfo,
+    pub capabilities: Capabilities,
+    /// False when the capabilities had to be guessed because the monitor did
+    /// not send them; see [`Probe::Partial`].
+    pub complete: bool,
+    pub layout: MonitorLayout,
+    pub device: D,
+}
+
+pub struct Engine<B: Backend> {
+    backend: B,
+    config: Config,
+    policy: RetryPolicy,
+    probe_policy: RetryPolicy,
+    sessions: Vec<Session<B::Device>>,
+    unsupported: Vec<MonitorInfo>,
+    /// Probe results by monitor key. Probing takes seconds, so it is done
+    /// once per monitor unless [`Engine::retry_incomplete`] asks again.
+    probed: HashMap<String, Probe>,
+    last_states: HashMap<String, MonitorState>,
+}
+
+impl<B: Backend> Engine<B> {
+    pub fn new(backend: B, config: Config) -> Self {
+        Self {
+            backend,
+            config,
+            policy: RetryPolicy::default(),
+            probe_policy: RetryPolicy::new(4, Duration::from_millis(250)),
+            sessions: Vec::new(),
+            unsupported: Vec::new(),
+            probed: HashMap::new(),
+            last_states: HashMap::new(),
+        }
+    }
+
+    /// Policy for reads and writes of VCP values.
+    pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Policy for the capabilities request made when a monitor is first seen.
+    pub fn with_probe_policy(mut self, policy: RetryPolicy) -> Self {
+        self.probe_policy = policy;
+        self
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    /// Replaces the configuration and re-applies profiles to known monitors.
+    pub fn set_config(&mut self, config: Config) {
+        self.config = config;
+        for session in &mut self.sessions {
+            session.layout = layout::resolve(
+                &session.info,
+                &session.capabilities,
+                self.config.profile_for(&session.info),
+            );
+        }
+    }
+
+    /// Looks for monitors again. New ones are probed; known ones reuse their
+    /// cached capabilities but get a fresh device.
+    pub fn rescan(&mut self) {
+        let found = self.backend.enumerate();
+        self.sessions.clear();
+        self.unsupported.clear();
+        // Keep what is known about monitors that went away, in case they come
+        // back, but not the open questions about them.
+        self.probed.retain(|key, probed| {
+            probed.is_complete() || found.iter().any(|(info, _)| info.key == *key)
+        });
+
+        for (info, mut device) in found {
+            let probed = match self.probed.get(&info.key) {
+                Some(known) => known.clone(),
+                None => {
+                    let probed = state::probe(&mut device, self.probe_policy, self.policy);
+                    if !probed.is_complete() {
+                        log::info!("{}: incomplete probe: {probed:?}", info.display_name());
+                    }
+                    self.probed.insert(info.key.clone(), probed.clone());
+                    probed
+                }
+            };
+            let complete = probed.is_complete();
+            match probed {
+                Probe::Complete(capabilities) | Probe::Partial(capabilities) => {
+                    let layout =
+                        layout::resolve(&info, &capabilities, self.config.profile_for(&info));
+                    self.sessions.push(Session {
+                        info,
+                        capabilities,
+                        complete,
+                        layout,
+                        device,
+                    });
+                }
+                Probe::Silent => self.unsupported.push(info),
+            }
+        }
+
+        let sessions = &self.sessions;
+        self.last_states
+            .retain(|key, _| sessions.iter().any(|session| session.info.key == *key));
+    }
+
+    /// True when some connected monitor did not send its capabilities: it
+    /// is either listed as unsupported or runs with guessed capabilities.
+    pub fn has_incomplete(&self) -> bool {
+        self.probed.values().any(|probed| !probed.is_complete())
+    }
+
+    /// True when some connected monitor runs with guessed capabilities.
+    pub fn has_guessed(&self) -> bool {
+        self.probed
+            .values()
+            .any(|probed| matches!(probed, Probe::Partial(_)))
+    }
+
+    /// True when some connected monitor did not answer at all.
+    pub fn has_silent(&self) -> bool {
+        self.probed
+            .values()
+            .any(|probed| matches!(probed, Probe::Silent))
+    }
+
+    /// Makes the next [`Engine::rescan`] probe again the monitors that did
+    /// not send their capabilities. A monitor that was waking up, or whose
+    /// answer collided with other DDC traffic, may answer now.
+    pub fn retry_incomplete(&mut self) {
+        self.probed.retain(|_, probed| probed.is_complete());
+    }
+
+    /// Reads the current state of every monitor.
+    pub fn refresh(&mut self) -> Vec<MonitorState> {
+        let mut states = Vec::with_capacity(self.sessions.len());
+        for session in &mut self.sessions {
+            let state = state::read_state(
+                &mut session.device,
+                &session.info.key,
+                &session.layout,
+                self.last_states.get(&session.info.key),
+                self.policy,
+            );
+            self.last_states
+                .insert(session.info.key.clone(), state.clone());
+            states.push(state);
+        }
+        states
+    }
+
+    /// Carries out one write. A failure may only mean that the device went
+    /// stale after a display change, so the monitor is looked up again and
+    /// the write repeated once before the error is reported.
+    pub fn write(&mut self, request: &WriteRequest) -> Result<(), DdcError> {
+        let Err(error) = self.write_once(request) else {
+            return Ok(());
+        };
+        log::info!(
+            "write of 0x{:02X} failed ({error}); looking for the monitor again",
+            request.code
+        );
+        self.rescan();
+        self.write_once(request)
+    }
+
+    fn write_once(&mut self, request: &WriteRequest) -> Result<(), DdcError> {
+        let policy = self.policy;
+        let session = self
+            .sessions
+            .iter_mut()
+            .find(|session| session.info.key == request.key)
+            .ok_or_else(|| DdcError::new("monitor is not connected"))?;
+        retry(policy, || {
+            session.device.set_vcp(request.code, request.value)
+        })
+    }
+
+    /// Monitors that answer over DDC/CI, in enumeration order. This is the
+    /// order of the states returned by [`Engine::refresh`].
+    pub fn sessions(&self) -> &[Session<B::Device>] {
+        &self.sessions
+    }
+
+    pub fn session_mut(&mut self, index: usize) -> Option<&mut Session<B::Device>> {
+        self.sessions.get_mut(index)
+    }
+
+    /// Monitors that are connected but do not answer over DDC/CI.
+    pub fn unsupported(&self) -> &[MonitorInfo] {
+        &self.unsupported
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::{self, Target};
+    use crate::fixtures::LG_CAPABILITIES;
+    use crate::mock::{MockBackend, MockDdc, MockMonitor};
+    use crate::state::Level;
+
+    const POLICY: RetryPolicy = RetryPolicy::immediate(3);
+
+    fn lg() -> MockMonitor {
+        MockMonitor::default()
+            .with_capabilities(LG_CAPABILITIES)
+            .with_value(0x10, 35, 100)
+            .with_value(0x62, 25, 100)
+            .with_value(0x8D, 2, 100)
+            .with_value(0x60, 0x10, 18)
+    }
+
+    fn engine_with(
+        monitors: Vec<(&str, &str, MockMonitor)>,
+    ) -> (Engine<MockBackend>, Vec<MockDdc>) {
+        let mut backend = MockBackend::default();
+        let handles = monitors
+            .into_iter()
+            .map(|(key, id, monitor)| backend.add(key, id, monitor))
+            .collect();
+        let mut engine = Engine::new(backend, Config::default())
+            .with_retry_policy(POLICY)
+            .with_probe_policy(POLICY);
+        engine.rescan();
+        (engine, handles)
+    }
+
+    fn write(key: &str, code: u8, value: u16) -> WriteRequest {
+        WriteRequest {
+            key: key.to_owned(),
+            code,
+            value,
+        }
+    }
+
+    #[test]
+    fn monitors_without_ddc_are_listed_separately() {
+        let (mut engine, _) = engine_with(vec![
+            ("panel", "TMX1603", MockMonitor::default()),
+            ("lg", "GSM77D4", lg()),
+        ]);
+        assert_eq!(engine.sessions().len(), 1);
+        assert_eq!(engine.sessions()[0].info.key, "lg");
+        assert_eq!(engine.unsupported().len(), 1);
+        assert_eq!(engine.unsupported()[0].key, "panel");
+
+        let states = engine.refresh();
+        assert_eq!(states.len(), 1);
+        assert_eq!(
+            states[0].brightness,
+            Some(Level {
+                value: 35,
+                max: 100
+            })
+        );
+        assert_eq!(states[0].layout.inputs.len(), 4);
+        assert_eq!(states[0].input, Some(3));
+    }
+
+    #[test]
+    fn capabilities_are_requested_once_per_monitor() {
+        let (mut engine, handles) = engine_with(vec![
+            ("panel", "TMX1603", MockMonitor::default()),
+            ("lg", "GSM77D4", lg()),
+        ]);
+        engine.rescan();
+        engine.rescan();
+        assert_eq!(handles[1].monitor().capability_requests, 1);
+        // The panel never answered: three attempts on the first scan only.
+        assert_eq!(handles[0].monitor().capability_requests, 3);
+        assert_eq!(engine.backend_mut().enumerations, 3);
+    }
+
+    #[test]
+    fn silent_monitor_is_probed_again_on_request() {
+        let (mut engine, handles) = engine_with(vec![("lg", "GSM77D4", lg())]);
+        assert_eq!(engine.sessions().len(), 1);
+
+        let late = MockMonitor { dead: true, ..lg() };
+        let late = engine.backend_mut().add("late", "DEL4321", late);
+        engine.rescan();
+        assert_eq!(engine.sessions().len(), 1);
+        assert_eq!(engine.unsupported().len(), 1);
+
+        late.monitor().dead = false;
+        engine.rescan();
+        assert_eq!(engine.sessions().len(), 1, "negative result is cached");
+
+        assert!(engine.has_incomplete());
+        engine.retry_incomplete();
+        engine.rescan();
+        assert_eq!(engine.sessions().len(), 2);
+        assert!(engine.unsupported().is_empty());
+        assert!(!engine.has_incomplete());
+        assert_eq!(handles[0].monitor().capability_requests, 1);
+    }
+
+    #[test]
+    fn guessed_capabilities_are_replaced_once_the_monitor_answers() {
+        // The capabilities request collides with something three times.
+        let (mut engine, handles) = engine_with(vec![(
+            "lg",
+            "GSM77D4",
+            MockMonitor {
+                capability_failures: 3,
+                ..lg()
+            },
+        )]);
+        assert!(engine.has_incomplete());
+        assert!(!engine.sessions()[0].complete);
+        let guessed = engine.refresh();
+        assert_eq!(
+            guessed[0].brightness,
+            Some(Level {
+                value: 35,
+                max: 100
+            })
+        );
+        assert!(
+            guessed[0].layout.inputs.is_empty(),
+            "inputs are unknown without capabilities"
+        );
+
+        // A plain rescan keeps the guess instead of asking again.
+        engine.rescan();
+        assert_eq!(handles[0].monitor().capability_requests, 3);
+
+        engine.retry_incomplete();
+        engine.rescan();
+        assert!(!engine.has_incomplete());
+        assert!(engine.sessions()[0].complete);
+        assert_eq!(engine.refresh()[0].layout.inputs.len(), 4);
+    }
+
+    #[test]
+    fn disconnected_monitor_disappears() {
+        let (mut engine, _) = engine_with(vec![("a", "GSM77D4", lg()), ("b", "GSM77D4", lg())]);
+        assert_eq!(engine.refresh().len(), 2);
+        engine.backend_mut().monitors.remove(0);
+        engine.rescan();
+        let states = engine.refresh();
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].key, "b");
+    }
+
+    #[test]
+    fn open_questions_go_away_with_the_monitor() {
+        let (mut engine, _) = engine_with(vec![
+            ("panel", "TMX1603", MockMonitor::default()),
+            (
+                "flaky",
+                "DEL4321",
+                MockMonitor {
+                    capability_failures: 3,
+                    ..lg()
+                },
+            ),
+            ("lg", "GSM77D4", lg()),
+        ]);
+        assert!(engine.has_silent() && engine.has_guessed() && engine.has_incomplete());
+
+        engine.backend_mut().monitors.remove(0);
+        engine.rescan();
+        assert!(!engine.has_silent());
+        assert!(engine.has_guessed());
+
+        engine.backend_mut().monitors.remove(0);
+        engine.rescan();
+        assert!(!engine.has_guessed() && !engine.has_incomplete());
+    }
+
+    #[test]
+    fn capabilities_survive_a_disconnect() {
+        let (mut engine, handles) = engine_with(vec![("lg", "GSM77D4", lg())]);
+        let monitor = engine.backend_mut().monitors.remove(0);
+        engine.rescan();
+        assert!(engine.sessions().is_empty());
+
+        engine.backend_mut().monitors.push(monitor);
+        engine.rescan();
+        assert_eq!(engine.sessions().len(), 1);
+        assert_eq!(handles[0].monitor().capability_requests, 1);
+    }
+
+    #[test]
+    fn actions_reach_the_hardware() {
+        let (mut engine, handles) = engine_with(vec![("lg", "GSM77D4", lg())]);
+        let mut states = engine.refresh();
+
+        let brightness = "brightness:+15".parse().expect("valid action");
+        let input = "input:hdmi1".parse().expect("valid action");
+        let mut writes = action::apply(&mut states, Target::All, &brightness);
+        writes.extend(action::apply(&mut states, Target::All, &input));
+        for request in &writes {
+            engine.write(request).expect("write succeeds");
+        }
+
+        assert_eq!(handles[0].monitor().writes, [(0x10, 50), (0x60, 0x11)]);
+        // What the interface assumed matches what the monitor now reports.
+        assert_eq!(engine.refresh(), states);
+    }
+
+    #[test]
+    fn transient_write_failure_is_retried() {
+        let (mut engine, handles) = engine_with(vec![("lg", "GSM77D4", lg())]);
+        handles[0].monitor().failures.insert(0x10, 2);
+        engine
+            .write(&write("lg", 0x10, 70))
+            .expect("third attempt succeeds");
+        assert_eq!(handles[0].monitor().writes, [(0x10, 70)]);
+        assert_eq!(engine.backend_mut().enumerations, 1, "no rescan was needed");
+    }
+
+    #[test]
+    fn stale_device_is_replaced_by_a_rescan() {
+        let (mut engine, handles) = engine_with(vec![("lg", "GSM77D4", lg())]);
+        // The handle the engine holds dies; the monitor reappears as a new device.
+        handles[0].monitor().dead = true;
+        let replacement = MockDdc::new(lg());
+        engine.backend_mut().monitors[0].1 = replacement.clone();
+
+        engine
+            .write(&write("lg", 0x62, 40))
+            .expect("write succeeds after the rescan");
+        assert!(handles[0].monitor().writes.is_empty());
+        assert_eq!(replacement.monitor().writes, [(0x62, 40)]);
+        assert_eq!(engine.backend_mut().enumerations, 2);
+        assert_eq!(
+            replacement.monitor().capability_requests,
+            0,
+            "capabilities came from the cache"
+        );
+    }
+
+    #[test]
+    fn write_to_an_unreachable_monitor_fails() {
+        let (mut engine, handles) = engine_with(vec![("lg", "GSM77D4", lg())]);
+        handles[0].monitor().dead = true;
+        assert!(engine.write(&write("lg", 0x10, 1)).is_err());
+        assert_eq!(
+            engine.write(&write("gone", 0x10, 1)),
+            Err(DdcError::new("monitor is not connected"))
+        );
+    }
+
+    #[test]
+    fn new_configuration_changes_the_layout() {
+        let (mut engine, _) = engine_with(vec![("lg", "GSM77D4", lg())]);
+        assert_eq!(engine.refresh()[0].layout.name, "LG");
+
+        let config = Config::parse(
+            r#"
+            [[monitor]]
+            match = ["GSM77D4"]
+            name = "Desk"
+            [[monitor.input]]
+            id = "laptop"
+            value = 0x10
+            "#,
+        )
+        .expect("valid configuration");
+        engine.set_config(config);
+
+        let states = engine.refresh();
+        assert_eq!(states[0].layout.name, "Desk");
+        assert_eq!(states[0].layout.inputs.len(), 1);
+        assert_eq!(states[0].input, Some(0));
+        // Still in force after the monitors are enumerated again.
+        engine.rescan();
+        assert_eq!(engine.refresh()[0].layout.name, "Desk");
+    }
+}

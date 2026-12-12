@@ -1,0 +1,403 @@
+//! The configuration file (`config.toml`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Deserialize;
+
+use crate::action::Action;
+use crate::hotkey::Hotkey;
+use crate::monitor::MonitorInfo;
+use crate::vcp;
+
+/// Commented template written when no configuration file exists yet.
+pub const DEFAULT_CONFIG: &str = include_str!("default_config.toml");
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("{0}")]
+    Syntax(#[from] toml::de::Error),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub general: General,
+    /// Key combination to action, e.g. `"Ctrl+Alt+2" = "input:hdmi1"`.
+    pub hotkeys: BTreeMap<String, String>,
+    #[serde(rename = "monitor")]
+    pub monitors: Vec<Profile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct General {
+    /// Change per mouse wheel notch over a slider.
+    pub wheel_step: u16,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        Self { wheel_step: 2 }
+    }
+}
+
+/// Settings for the monitors whose hardware id is listed in `match`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    /// EDID hardware ids such as `GSM77D4`; `*` matches every monitor.
+    #[serde(rename = "match")]
+    pub matches: Vec<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, rename = "input")]
+    pub inputs: Vec<InputDef>,
+    #[serde(default, rename = "control")]
+    pub controls: Vec<ControlDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputDef {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    /// VCP code that selects the input. Some monitors ignore the standard
+    /// 0x60 and want a vendor code instead.
+    #[serde(default = "default_input_code")]
+    pub code: u8,
+    pub value: u16,
+}
+
+fn default_input_code() -> u8 {
+    vcp::INPUT_SOURCE
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlDef {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub code: u8,
+    pub options: Vec<OptionDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptionDef {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub value: u16,
+}
+
+impl Config {
+    /// Parses and validates a configuration file.
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        let config: Config = toml::from_str(text)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// The first profile that matches the monitor.
+    pub fn profile_for(&self, info: &MonitorInfo) -> Option<&Profile> {
+        self.monitors.iter().find(|profile| {
+            profile.matches.iter().any(|pattern| {
+                pattern == "*"
+                    || info
+                        .hardware_id
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(pattern))
+            })
+        })
+    }
+
+    /// Hotkeys with their actions, ordered by key combination.
+    pub fn bindings(&self) -> Result<Vec<(Hotkey, Action)>, ConfigError> {
+        let mut bindings: BTreeMap<Hotkey, Action> = BTreeMap::new();
+        for (keys, action) in &self.hotkeys {
+            let hotkey: Hotkey = keys.parse().map_err(invalid)?;
+            let action: Action = action.parse().map_err(invalid)?;
+            if bindings.insert(hotkey, action).is_some() {
+                return Err(ConfigError::Invalid(format!(
+                    "hotkey {hotkey} is assigned twice"
+                )));
+            }
+        }
+        Ok(bindings.into_iter().collect())
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        self.bindings()?;
+        for (index, profile) in self.monitors.iter().enumerate() {
+            let place = format!("monitor #{}", index + 1);
+            if profile
+                .matches
+                .iter()
+                .all(|pattern| pattern.trim().is_empty())
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "{place}: `match` lists no hardware id"
+                )));
+            }
+            check_ids(
+                &place,
+                "input",
+                profile.inputs.iter().map(|input| input.id.as_str()),
+            )?;
+            check_ids(
+                &place,
+                "control",
+                profile.controls.iter().map(|control| control.id.as_str()),
+            )?;
+            for control in &profile.controls {
+                let place = format!("{place}, control {:?}", control.id);
+                if control.options.is_empty() {
+                    return Err(ConfigError::Invalid(format!("{place}: no options")));
+                }
+                check_ids(
+                    &place,
+                    "option",
+                    control.options.iter().map(|option| option.id.as_str()),
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn invalid(error: impl std::fmt::Display) -> ConfigError {
+    ConfigError::Invalid(error.to_string())
+}
+
+/// Ids end up inside `kind:id` action strings and are matched without regard
+/// to case, so they must be unique that way and free of separators.
+fn check_ids<'a>(
+    place: &str,
+    kind: &str,
+    ids: impl Iterator<Item = &'a str>,
+) -> Result<(), ConfigError> {
+    let mut seen = BTreeSet::new();
+    for id in ids {
+        if id.is_empty() || id.contains(|c: char| c == ':' || c.is_whitespace()) {
+            return Err(ConfigError::Invalid(format!(
+                "{place}: {kind} id {id:?} must be non-empty, without spaces or colons"
+            )));
+        }
+        if !seen.insert(id.to_ascii_lowercase()) {
+            return Err(ConfigError::Invalid(format!(
+                "{place}: {kind} id {id:?} is used twice"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::{Amount, LevelKind};
+
+    fn error(text: &str) -> String {
+        Config::parse(text)
+            .expect_err("configuration should be rejected")
+            .to_string()
+    }
+
+    fn info(hardware_id: &str) -> MonitorInfo {
+        MonitorInfo {
+            hardware_id: Some(hardware_id.to_owned()),
+            ..MonitorInfo::default()
+        }
+    }
+
+    #[test]
+    fn empty_file_gives_defaults() {
+        let config = Config::parse("").expect("valid configuration");
+        assert_eq!(config, Config::default());
+        assert_eq!(config.general.wheel_step, 2);
+        assert!(config.hotkeys.is_empty());
+        assert!(config.monitors.is_empty());
+    }
+
+    #[test]
+    fn template_is_a_valid_configuration() {
+        let config = Config::parse(DEFAULT_CONFIG).expect("template must parse");
+        assert_eq!(
+            config,
+            Config::default(),
+            "the template must only contain comments"
+        );
+    }
+
+    #[test]
+    fn template_examples_are_valid_once_uncommented() {
+        // Every example line in the template starts with "# " followed by
+        // TOML; prose comments start with "## ".
+        let uncommented: String = DEFAULT_CONFIG
+            .lines()
+            .filter(|line| !line.starts_with("##"))
+            .map(|line| line.strip_prefix("# ").unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let config = Config::parse(&uncommented).expect("uncommented template must parse");
+        assert!(!config.hotkeys.is_empty());
+        assert!(!config.monitors.is_empty());
+        assert!(!config.monitors[0].inputs.is_empty());
+        assert!(!config.monitors[0].controls.is_empty());
+    }
+
+    #[test]
+    fn full_configuration_is_read() {
+        let config = Config::parse(
+            r#"
+            [general]
+            wheel_step = 5
+
+            [hotkeys]
+            "Ctrl+Alt+Up" = "brightness:+10"
+            "Ctrl+Alt+2" = "input:pc"
+
+            [[monitor]]
+            match = ["GSM77D2", "GSM77D4"]
+            name = "LG"
+
+            [[monitor.input]]
+            id = "pc"
+            name = "HDMI 1"
+            value = 0x11
+
+            [[monitor.control]]
+            id = "usb"
+            code = 0xE7
+            options = [{ id = "c", value = 1 }, { id = "b", name = "USB-B", value = 0xFF02 }]
+            "#,
+        )
+        .expect("valid configuration");
+
+        assert_eq!(config.general.wheel_step, 5);
+        let profile = &config.monitors[0];
+        assert_eq!(profile.matches, ["GSM77D2", "GSM77D4"]);
+        assert_eq!(profile.inputs[0].code, 0x60);
+        assert_eq!(profile.inputs[0].value, 0x11);
+        assert_eq!(profile.controls[0].code, 0xE7);
+        assert_eq!(profile.controls[0].options[1].value, 0xFF02);
+
+        let bindings = config.bindings().expect("valid hotkeys");
+        assert_eq!(bindings.len(), 2);
+        assert!(bindings.iter().any(|(hotkey, action)| {
+            hotkey.to_string() == "Ctrl+Alt+Up"
+                && *action
+                    == Action::Level {
+                        kind: LevelKind::Brightness,
+                        amount: Amount::Relative(10),
+                    }
+        }));
+    }
+
+    #[test]
+    fn profile_matches_by_hardware_id() {
+        let config = Config::parse(
+            "[[monitor]]\nmatch = [\"gsm77d4\"]\nname = \"LG\"\n\n[[monitor]]\nmatch = [\"*\"]\nname = \"Other\"\n",
+        )
+        .expect("valid configuration");
+        assert_eq!(
+            config
+                .profile_for(&info("GSM77D4"))
+                .and_then(|p| p.name.as_deref()),
+            Some("LG")
+        );
+        assert_eq!(
+            config
+                .profile_for(&info("DEL4321"))
+                .and_then(|p| p.name.as_deref()),
+            Some("Other")
+        );
+        assert_eq!(
+            config
+                .profile_for(&MonitorInfo::default())
+                .and_then(|p| p.name.as_deref()),
+            Some("Other")
+        );
+    }
+
+    #[test]
+    fn monitor_without_profile_gets_none() {
+        let config =
+            Config::parse("[[monitor]]\nmatch = [\"GSM77D4\"]\n").expect("valid configuration");
+        assert!(config.profile_for(&info("DEL4321")).is_none());
+        assert!(config.profile_for(&MonitorInfo::default()).is_none());
+    }
+
+    #[test]
+    fn syntax_errors_are_reported() {
+        assert!(matches!(
+            Config::parse("[general"),
+            Err(ConfigError::Syntax(_))
+        ));
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        assert!(error("[general]\nwheel_stpe = 3\n").contains("wheel_stpe"));
+        assert!(error("[[monitor]]\nmatch = [\"*\"]\nnmae = \"x\"\n").contains("nmae"));
+    }
+
+    #[test]
+    fn out_of_range_numbers_are_rejected() {
+        let text = "[[monitor]]\nmatch = [\"*\"]\n[[monitor.input]]\nid = \"a\"\ncode = 0x160\nvalue = 1\n";
+        assert!(matches!(Config::parse(text), Err(ConfigError::Syntax(_))));
+    }
+
+    #[test]
+    fn bad_hotkeys_and_actions_are_rejected() {
+        assert!(error("[hotkeys]\n\"Ctrl+Nope\" = \"mute\"\n").contains("Ctrl+Nope"));
+        assert!(error("[hotkeys]\n\"Ctrl+M\" = \"mute:maybe\"\n").contains("mute:maybe"));
+    }
+
+    #[test]
+    fn the_same_hotkey_written_twice_is_rejected() {
+        let text = "[hotkeys]\n\"Ctrl+Alt+M\" = \"mute\"\n\"alt+ctrl+m\" = \"mute:on\"\n";
+        assert!(error(text).contains("assigned twice"));
+    }
+
+    #[test]
+    fn profile_needs_a_match() {
+        assert!(error("[[monitor]]\nmatch = []\n").contains("match"));
+        assert!(error("[[monitor]]\nmatch = [\" \"]\n").contains("match"));
+    }
+
+    #[test]
+    fn ids_must_be_unique_and_plain() {
+        let input = |id: &str| {
+            format!(
+                "[[monitor]]\nmatch = [\"*\"]\n[[monitor.input]]\nid = \"a\"\nvalue = 1\n[[monitor.input]]\nid = \"{id}\"\nvalue = 2\n"
+            )
+        };
+        assert!(error(&input("A")).contains("used twice"));
+        assert!(error(&input("b c")).contains("without spaces"));
+        assert!(error(&input("b:c")).contains("without spaces"));
+        assert!(error(&input("")).contains("non-empty"));
+        assert!(Config::parse(&input("b")).is_ok());
+    }
+
+    #[test]
+    fn control_needs_options_with_unique_ids() {
+        let control = |options: &str| {
+            format!(
+                "[[monitor]]\nmatch = [\"*\"]\n[[monitor.control]]\nid = \"usb\"\ncode = 0xE7\noptions = [{options}]\n"
+            )
+        };
+        assert!(error(&control("")).contains("no options"));
+        assert!(
+            error(&control(
+                "{ id = \"a\", value = 1 }, { id = \"a\", value = 2 }"
+            ))
+            .contains("used twice")
+        );
+        assert!(Config::parse(&control("{ id = \"a\", value = 1 }")).is_ok());
+    }
+}

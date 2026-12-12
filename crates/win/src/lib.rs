@@ -1,0 +1,19 @@
+//! Windows platform layer for mondeck.
+//!
+//! Everything that calls the Win32 API lives here, behind safe functions, so
+//! the command line tool and the tray application contain no `unsafe` code
+//! for it.
+
+#![cfg(windows)]
+
+pub mod autostart;
+pub mod clock;
+pub mod ddc;
+pub mod hotkeys;
+pub mod instance;
+pub mod screen;
+pub mod settings;
+pub mod shell;
+pub mod theme;
+mod util;
+pub mod window;

@@ -1,0 +1,138 @@
+//! In-memory monitors for tests of this crate and of the crates built on it.
+
+use std::cell::{RefCell, RefMut};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use crate::ddc::{Ddc, DdcError};
+use crate::engine::Backend;
+use crate::monitor::MonitorInfo;
+use crate::vcp::VcpValue;
+
+/// The simulated hardware behind a [`MockDdc`].
+#[derive(Debug, Default)]
+pub struct MockMonitor {
+    /// Capabilities string; `None` makes the request fail.
+    pub capabilities: Option<String>,
+    /// Number of upcoming capabilities requests that fail.
+    pub capability_failures: u32,
+    pub capability_requests: u32,
+    pub values: BTreeMap<u8, VcpValue>,
+    /// Number of upcoming requests that fail, per VCP code.
+    pub failures: BTreeMap<u8, u32>,
+    /// Makes every request fail, like a monitor switched to another input.
+    pub dead: bool,
+    /// Codes of all read requests, including failed ones.
+    pub reads: Vec<u8>,
+    /// Successful writes, in order.
+    pub writes: Vec<(u8, u16)>,
+}
+
+impl MockMonitor {
+    pub fn with_capabilities(mut self, capabilities: &str) -> Self {
+        self.capabilities = Some(capabilities.to_owned());
+        self
+    }
+
+    pub fn with_value(mut self, code: u8, current: u16, maximum: u16) -> Self {
+        self.values.insert(code, VcpValue::new(current, maximum));
+        self
+    }
+
+    fn check(&mut self, code: u8) -> Result<(), DdcError> {
+        if self.dead {
+            return Err(DdcError::new("monitor does not answer"));
+        }
+        if let Some(remaining) = self.failures.get_mut(&code)
+            && *remaining > 0
+        {
+            *remaining -= 1;
+            return Err(DdcError::new("transient failure"));
+        }
+        Ok(())
+    }
+}
+
+/// A handle to a [`MockMonitor`]. Clones share the monitor, so a test can
+/// keep one handle and inspect what the code under test did with another.
+#[derive(Debug, Clone, Default)]
+pub struct MockDdc(Rc<RefCell<MockMonitor>>);
+
+impl MockDdc {
+    pub fn new(monitor: MockMonitor) -> Self {
+        Self(Rc::new(RefCell::new(monitor)))
+    }
+
+    pub fn monitor(&self) -> RefMut<'_, MockMonitor> {
+        self.0.borrow_mut()
+    }
+}
+
+impl Ddc for MockDdc {
+    fn capabilities(&mut self) -> Result<String, DdcError> {
+        let mut monitor = self.monitor();
+        monitor.capability_requests += 1;
+        if monitor.dead {
+            return Err(DdcError::new("monitor does not answer"));
+        }
+        if monitor.capability_failures > 0 {
+            monitor.capability_failures -= 1;
+            return Err(DdcError::new("transient failure"));
+        }
+        monitor
+            .capabilities
+            .clone()
+            .ok_or_else(|| DdcError::new("no capabilities string"))
+    }
+
+    fn get_vcp(&mut self, code: u8) -> Result<VcpValue, DdcError> {
+        let mut monitor = self.monitor();
+        monitor.reads.push(code);
+        monitor.check(code)?;
+        monitor
+            .values
+            .get(&code)
+            .copied()
+            .ok_or_else(|| DdcError::new("unsupported VCP code"))
+    }
+
+    fn set_vcp(&mut self, code: u8, value: u16) -> Result<(), DdcError> {
+        let mut monitor = self.monitor();
+        monitor.check(code)?;
+        monitor.writes.push((code, value));
+        let maximum = monitor.values.get(&code).map_or(0, |reply| reply.maximum);
+        monitor.values.insert(code, VcpValue::new(value, maximum));
+        Ok(())
+    }
+}
+
+/// A set of monitors that can be changed between enumerations.
+#[derive(Debug, Default)]
+pub struct MockBackend {
+    pub monitors: Vec<(MonitorInfo, MockDdc)>,
+    pub enumerations: u32,
+}
+
+impl MockBackend {
+    /// Adds a monitor identified by `key` and returns a handle to it.
+    pub fn add(&mut self, key: &str, hardware_id: &str, monitor: MockMonitor) -> MockDdc {
+        let info = MonitorInfo {
+            key: key.to_owned(),
+            hardware_id: Some(hardware_id.to_owned()),
+            name: Some(key.to_uppercase()),
+            ..MonitorInfo::default()
+        };
+        let device = MockDdc::new(monitor);
+        self.monitors.push((info, device.clone()));
+        device
+    }
+}
+
+impl Backend for MockBackend {
+    type Device = MockDdc;
+
+    fn enumerate(&mut self) -> Vec<(MonitorInfo, MockDdc)> {
+        self.enumerations += 1;
+        self.monitors.clone()
+    }
+}

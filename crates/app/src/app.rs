@@ -1,0 +1,708 @@
+//! The tray application: glue between the interface, the hotkeys and the
+//! DDC thread.
+//!
+//! Everything here runs on the UI thread. The monitors are only ever touched
+//! by the DDC thread; this side keeps a copy of their state, changes the copy
+//! the moment the user acts, and sends the matching writes off. Reports from
+//! the DDC thread correct the copy afterwards.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use mondeck_core::action::{self, Action, Amount, LevelKind, Switch, Target};
+use mondeck_core::config::Config;
+use mondeck_core::state::MonitorState;
+use mondeck_core::worker::{Command, Event};
+use mondeck_win::hotkeys::HotkeyManager;
+use mondeck_win::instance::SingleInstance;
+use mondeck_win::screen::Screen;
+use mondeck_win::{autostart, screen, settings, shell, theme, window};
+use slint::winit_030::winit::event::WindowEvent;
+use slint::winit_030::winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use slint::winit_030::{EventResult, WinitWindowAccessor};
+use slint::{ComponentHandle, Model, VecModel};
+
+use crate::ui::{Flyout, MonitorData, Theme, Tray};
+use crate::worker::Worker;
+use crate::{logger, model, placement};
+
+/// Gap between the flyout and the edges of the work area, in logical pixels.
+const MARGIN: f32 = 12.0;
+
+/// A click on the notification icon while the flyout is open first takes the
+/// focus away, which hides the flyout, and then arrives as a click. Within
+/// this time after hiding, a click therefore must not open it again.
+const REOPEN_GUARD: Duration = Duration::from_millis(300);
+
+/// When to ask again, after start, monitors that have not sent their
+/// capabilities. A monitor may still be waking up when the session starts.
+const STARTUP_REPROBES: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(6),
+    Duration::from_secs(15),
+];
+
+/// Shortest time between later attempts, which are made when the flyout is
+/// open. A monitor running on guessed capabilities lacks its inputs, so it is
+/// asked often; one that never answered is most likely a laptop panel.
+const REPROBE_GUESSED: Duration = Duration::from_secs(60);
+const REPROBE_SILENT: Duration = Duration::from_secs(600);
+
+/// Window class of the invisible window that stands for a running instance.
+const OWNER_CLASS: &str = "mondeck.owner";
+
+/// How many frames the flyout may take to settle on its size before it is
+/// revealed regardless.
+const SETTLE_FRAMES: u32 = 6;
+
+/// How long the flyout may stay cloaked at most. Frames normally arrive
+/// within milliseconds; this is the guard against one that never comes.
+const SETTLE_TIMEOUT: Duration = Duration::from_millis(400);
+
+const STATUS_SEARCHING: &str = "Поиск мониторов…";
+const STATUS_NONE: &str = "Мониторы с DDC/CI не найдены";
+
+/// Slint builds the rows of the flyout while drawing a frame, so the height
+/// the content needs is only known after a frame. The flyout is therefore
+/// shown cloaked, sized once that frame is through, and revealed after that.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Visibility {
+    Hidden,
+    /// Shown but cloaked, for the given number of frames so far.
+    Settling(u32),
+    Revealed,
+}
+
+struct App {
+    flyout: Flyout,
+    tray: Tray,
+    rows: Rc<VecModel<MonitorData>>,
+    /// What the interface assumes the monitors are set to.
+    monitors: Vec<MonitorState>,
+    /// Counts the user's actions. A report requested before the latest action
+    /// describes the monitors as they were and is ignored.
+    generation: u64,
+    worker: Worker,
+    hotkeys: HotkeyManager,
+    /// Actions of the registered hotkeys, indexed by hotkey id.
+    bindings: Vec<Action>,
+    config_path: PathBuf,
+    visibility: Visibility,
+    /// The screen the flyout was opened on.
+    screen: Option<Screen>,
+    hidden_at: Option<Instant>,
+    /// Whether the notice outlives the flyout being hidden.
+    notice_stays: bool,
+    startup_reprobes: usize,
+    last_reprobe: Instant,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Runs `action` on the application. For callbacks that Slint invokes from
+/// its event loop.
+fn with_app(action: impl FnOnce(&mut App)) {
+    APP.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut app) => {
+            if let Some(app) = app.as_mut() {
+                action(app);
+            }
+        }
+        Err(_) => log::warn!("an event arrived while another one was handled and was dropped"),
+    });
+}
+
+/// Queues `action` to run on the application from the event loop. For
+/// everything that does not come from there: the DDC thread, and the window
+/// procedures of the hotkeys, the notification icon and the flyout, which
+/// Windows calls in between or in the middle of the loop's own work.
+fn post(action: impl FnOnce(&mut App) + Send + 'static) {
+    if slint::invoke_from_event_loop(move || with_app(action)).is_err() {
+        log::error!("the event loop is gone");
+    }
+}
+
+/// Starts the application, or with `--quit` asks the running one to exit.
+pub fn run() -> ExitCode {
+    if std::env::args().any(|argument| argument == "--quit") {
+        window::request_close(OWNER_CLASS);
+        return ExitCode::SUCCESS;
+    }
+    let Some(_instance) = SingleInstance::acquire("mondeck") else {
+        return ExitCode::SUCCESS;
+    };
+    logger::init(&settings::log_path());
+    std::panic::set_hook(Box::new(|panic| {
+        // Half an application is worse than none: its icon would stay in the
+        // notification area and do nothing.
+        log::error!("{panic}");
+        log::logger().flush();
+        std::process::exit(101);
+    }));
+    log::info!("mondeck {} starting", env!("CARGO_PKG_VERSION"));
+
+    match start() {
+        Ok(()) => {
+            log::info!("exiting");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            log::error!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn start() -> Result<(), Box<dyn std::error::Error>> {
+    // Closing the owner window is the request to exit: from `--quit`, from
+    // `taskkill`, or from Windows at the end of the session.
+    let owner = window::create_owner(OWNER_CLASS, quit)?;
+    slint::BackendSelector::new()
+        .backend_name("winit".to_owned())
+        .renderer_name("software".to_owned())
+        .with_winit_window_attributes_hook(move |attributes| {
+            // An owned window has no taskbar button and stays out of Alt+Tab.
+            attributes
+                .with_owner_window(owner)
+                .with_skip_taskbar(true)
+                .with_undecorated_shadow(true)
+                .with_corner_preference(CornerPreference::Round)
+        })
+        .select()?;
+
+    let config_path = settings::config_path();
+    let (config, config_error) = match settings::load_config(&config_path) {
+        Ok(config) => (config, None),
+        Err(error) => {
+            log::error!("{error}");
+            (Config::default(), Some(error.to_string()))
+        }
+    };
+
+    let flyout = Flyout::new()?;
+    let rows = Rc::new(VecModel::<MonitorData>::default());
+    flyout.set_monitors(rows.clone().into());
+    flyout.set_status(STATUS_SEARCHING.into());
+    flyout.set_wheel_step(wheel_step(&config));
+    connect_flyout(&flyout);
+
+    let tray = Tray::new()?;
+    tray.set_image(tray_image());
+    tray.set_about(format!("mondeck {}", env!("CARGO_PKG_VERSION")).into());
+    tray.set_autostart(autostart::is_enabled());
+    connect_tray(&tray, config_path.clone());
+
+    let worker = Worker::spawn(config.clone(), |event| post(move |app| app.on_event(event)))?;
+    let hotkeys = HotkeyManager::new(|id| post(move |app| app.on_hotkey(id)))?;
+
+    let mut app = App {
+        flyout,
+        tray,
+        rows,
+        monitors: Vec::new(),
+        generation: 0,
+        worker,
+        hotkeys,
+        bindings: Vec::new(),
+        config_path,
+        visibility: Visibility::Hidden,
+        screen: None,
+        hidden_at: None,
+        notice_stays: false,
+        startup_reprobes: 0,
+        last_reprobe: Instant::now(),
+    };
+    app.register_hotkeys(&config);
+    if let Some(error) = config_error {
+        // Shown when the flyout is opened; nothing pops up at logon.
+        app.set_notice(&format!("Конфигурация не загружена: {error}"), true);
+    }
+    app.request_refresh(true, false);
+    APP.with(|cell| *cell.borrow_mut() = Some(app));
+
+    if std::env::args().any(|argument| argument == "--show") {
+        post(App::show_flyout);
+    }
+
+    slint::run_event_loop_until_quit()?;
+
+    // Stops the DDC thread and removes the hotkeys and the icon while the
+    // toolkit is still around.
+    APP.with(|cell| cell.borrow_mut().take());
+    Ok(())
+}
+
+fn wheel_step(config: &Config) -> i32 {
+    i32::from(config.general.wheel_step.max(1))
+}
+
+/// The notification icon at the size Windows shows it, so it is not scaled.
+fn tray_image() -> slint::Image {
+    let bitmap = mondeck_icon::render(screen::small_icon_size());
+    let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+        &bitmap.rgba,
+        bitmap.size,
+        bitmap.size,
+    );
+    slint::Image::from_rgba8(pixels)
+}
+
+fn target(monitor: i32) -> Target {
+    Target::Index(usize::try_from(monitor).unwrap_or(usize::MAX))
+}
+
+fn connect_flyout(flyout: &Flyout) {
+    flyout.on_set_brightness(|monitor, value| {
+        with_app(|app| app.set_level(monitor, LevelKind::Brightness, value));
+    });
+    flyout.on_set_volume(|monitor, value| {
+        with_app(|app| app.set_level(monitor, LevelKind::Volume, value));
+    });
+    flyout.on_toggle_mute(|monitor| {
+        with_app(|app| app.act(target(monitor), &Action::Mute(Switch::Toggle)));
+    });
+    flyout.on_select_input(|monitor, input| with_app(|app| app.select_input(monitor, input)));
+    flyout.on_select_control(|monitor, control, option| {
+        with_app(|app| app.select_control(monitor, control, option));
+    });
+    flyout.on_dismiss(|| with_app(App::hide_flyout));
+    // Alt+F4 and the like close the flyout the same way Escape does.
+    flyout.window().on_close_requested(|| {
+        post(App::hide_flyout);
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+
+    flyout.window().on_winit_window_event(|_, event| {
+        match event {
+            // A flyout goes away when the user turns to something else.
+            WindowEvent::Focused(false) => post(App::hide_flyout),
+            // Posted, so that it runs once Slint has drawn the frame.
+            WindowEvent::RedrawRequested => post(App::after_frame),
+            _ => {}
+        }
+        EventResult::Propagate
+    });
+}
+
+fn connect_tray(tray: &Tray, config_path: PathBuf) {
+    tray.on_activate(|| post(App::toggle_flyout));
+    tray.on_toggle_autostart(|| post(App::toggle_autostart));
+    tray.on_reload_config(|| post(App::reload_config));
+    tray.on_open_config(move || {
+        // Not through the application: starting the editor can make Windows
+        // dispatch other events to this thread before it returns.
+        if let Err(error) = shell::open_in_editor(&config_path) {
+            log::warn!("cannot open {}: {error}", config_path.display());
+        }
+    });
+    tray.on_quit(quit);
+}
+
+fn quit() {
+    if slint::quit_event_loop().is_err() {
+        log::error!("the event loop is gone");
+    }
+}
+
+impl App {
+    fn request_refresh(&mut self, rescan: bool, reprobe: bool) {
+        if reprobe {
+            self.last_reprobe = Instant::now();
+        }
+        self.worker.send(Command::Refresh {
+            generation: self.generation,
+            rescan,
+            reprobe,
+        });
+    }
+
+    /// Carries out an action: the interface changes at once, the monitors
+    /// follow as fast as DDC allows.
+    fn act(&mut self, target: Target, action: &Action) {
+        if *action == Action::ToggleFlyout {
+            self.toggle_flyout();
+            return;
+        }
+        let writes = action::apply(&mut self.monitors, target, action);
+        if writes.is_empty() {
+            return;
+        }
+        self.generation += 1;
+        for write in writes {
+            self.worker.send(Command::Write(write));
+        }
+        self.show_values();
+    }
+
+    fn set_level(&mut self, monitor: i32, kind: LevelKind, value: i32) {
+        let value = u16::try_from(value.max(0)).unwrap_or(u16::MAX);
+        self.act(
+            target(monitor),
+            &Action::Level {
+                kind,
+                amount: Amount::Absolute(value),
+            },
+        );
+    }
+
+    fn select_input(&mut self, monitor: i32, input: i32) {
+        let id = usize::try_from(monitor)
+            .ok()
+            .and_then(|monitor| self.monitors.get(monitor))
+            .zip(usize::try_from(input).ok())
+            .and_then(|(state, input)| state.layout.inputs.get(input))
+            .map(|input| input.id.clone());
+        if let Some(id) = id {
+            self.act(target(monitor), &Action::Input(id));
+            // The monitor is about to show something else.
+            self.hide_flyout();
+        }
+    }
+
+    fn select_control(&mut self, monitor: i32, control: i32, option: i32) {
+        let ids = usize::try_from(monitor)
+            .ok()
+            .and_then(|monitor| self.monitors.get(monitor))
+            .zip(usize::try_from(control).ok())
+            .and_then(|(state, control)| state.layout.controls.get(control))
+            .zip(usize::try_from(option).ok())
+            .and_then(|(control, option)| {
+                Some((control.id.clone(), control.options.get(option)?.id.clone()))
+            });
+        if let Some((control, option)) = ids {
+            self.act(target(monitor), &Action::Control { control, option });
+        }
+    }
+
+    fn on_hotkey(&mut self, id: u32) {
+        if let Some(action) = self.bindings.get(id as usize).cloned() {
+            self.act(Target::All, &action);
+        }
+    }
+
+    fn on_event(&mut self, event: Event) {
+        match event {
+            Event::States {
+                generation,
+                states,
+                guessed,
+                silent,
+            } => {
+                if generation == self.generation {
+                    self.show_states(states);
+                } else {
+                    log::debug!(
+                        "report {generation} is older than action {}",
+                        self.generation
+                    );
+                }
+                self.reprobe_if_due(guessed, silent);
+            }
+            Event::WriteFailed { request, message } => {
+                log::warn!(
+                    "write of 0x{:02X} to {} failed: {message}",
+                    request.code,
+                    request.key
+                );
+                // The assumed state is wrong now; find out the real one.
+                self.request_refresh(true, false);
+            }
+        }
+    }
+
+    /// Asks monitors that have not sent their capabilities again: a few times
+    /// soon after start, later only now and then while the flyout is open.
+    fn reprobe_if_due(&mut self, guessed: bool, silent: bool) {
+        if !guessed && !silent {
+            return;
+        }
+        if let Some(&delay) = STARTUP_REPROBES.get(self.startup_reprobes) {
+            self.startup_reprobes += 1;
+            slint::Timer::single_shot(delay, || with_app(|app| app.request_refresh(true, true)));
+            return;
+        }
+        let interval = if guessed {
+            REPROBE_GUESSED
+        } else {
+            REPROBE_SILENT
+        };
+        if self.visibility != Visibility::Hidden && self.last_reprobe.elapsed() >= interval {
+            self.request_refresh(true, true);
+        }
+    }
+
+    /// Takes over a report from the DDC thread.
+    fn show_states(&mut self, states: Vec<MonitorState>) {
+        let same_layout = states.len() == self.monitors.len()
+            && states
+                .iter()
+                .zip(&self.monitors)
+                .all(|(new, old)| new.key == old.key && new.layout == old.layout);
+        self.monitors = states;
+        if same_layout {
+            self.show_values();
+        } else {
+            let rows: Vec<MonitorData> = self.monitors.iter().map(model::monitor_data).collect();
+            self.rows.set_vec(rows);
+            self.tray.set_hint(model::hint(&self.monitors).into());
+        }
+        self.flyout.set_status(
+            if self.monitors.is_empty() {
+                STATUS_NONE
+            } else {
+                ""
+            }
+            .into(),
+        );
+    }
+
+    /// Copies the assumed values into the rows the interface shows.
+    fn show_values(&mut self) {
+        for (index, state) in self.monitors.iter().enumerate() {
+            if let Some(mut row) = self.rows.row_data(index) {
+                model::update_values(&mut row, state);
+                self.rows.set_row_data(index, row);
+            }
+        }
+        self.tray.set_hint(model::hint(&self.monitors).into());
+    }
+
+    fn toggle_flyout(&mut self) {
+        if self.visibility != Visibility::Hidden {
+            self.hide_flyout();
+        } else if self.hidden_at.is_none_or(|at| at.elapsed() >= REOPEN_GUARD) {
+            self.show_flyout();
+        }
+    }
+
+    fn show_flyout(&mut self) {
+        if self.visibility != Visibility::Hidden {
+            return;
+        }
+        self.flyout
+            .global::<Theme>()
+            .set_dark(theme::system_uses_dark_mode());
+        // The corner of the screen the pointer is on: the notification area
+        // that was just clicked, or the screen in use for a hotkey.
+        let (x, y) = screen::cursor_position().unwrap_or((0, 0));
+        self.screen = screen::screen_at(x, y);
+
+        self.set_cloaked(true);
+        self.place();
+        if let Err(error) = self.flyout.show() {
+            log::error!("cannot show the flyout: {error}");
+            self.set_cloaked(false);
+            return;
+        }
+        // The very first time, the window only exists from here on.
+        self.set_cloaked(true);
+        self.visibility = Visibility::Settling(0);
+        slint::Timer::single_shot(SETTLE_TIMEOUT, || with_app(App::reveal));
+        // The monitors may have changed since the last look.
+        self.request_refresh(true, false);
+    }
+
+    /// Ends the cloaked phase of an opening flyout.
+    fn reveal(&mut self) {
+        if !matches!(self.visibility, Visibility::Settling(_)) {
+            return;
+        }
+        self.set_cloaked(false);
+        self.take_foreground();
+        self.visibility = Visibility::Revealed;
+    }
+
+    fn hide_flyout(&mut self) {
+        if self.visibility == Visibility::Hidden {
+            return;
+        }
+        if let Err(error) = self.flyout.hide() {
+            log::warn!("cannot hide the flyout: {error}");
+        }
+        self.visibility = Visibility::Hidden;
+        self.hidden_at = Some(Instant::now());
+        if !self.notice_stays {
+            self.flyout.set_notice("".into());
+        }
+    }
+
+    /// Runs after every frame the flyout has drawn: by now the height its
+    /// content needs is known.
+    fn after_frame(&mut self) {
+        let Visibility::Settling(frames) = self.visibility else {
+            if self.visibility == Visibility::Revealed {
+                // The content may have changed under an open flyout.
+                self.fit();
+            }
+            return;
+        };
+        if self.fit() || frames >= SETTLE_FRAMES {
+            self.reveal();
+        } else {
+            self.visibility = Visibility::Settling(frames + 1);
+            // Windows may refuse the new size, in which case nothing would
+            // prompt another frame.
+            self.flyout.window().request_redraw();
+        }
+    }
+
+    /// Makes the window as large as its content. Returns true when it already
+    /// was; otherwise the change is under way and another frame follows.
+    fn fit(&self) -> bool {
+        let Some(screen) = self.screen else {
+            return true;
+        };
+        let wanted = self.wanted_size(screen);
+        let actual = self.flyout.window().size();
+        let fits = (actual.width as i32 - wanted.0).abs() <= 1
+            && (actual.height as i32 - wanted.1).abs() <= 1;
+        if !fits {
+            self.place();
+        }
+        fits
+    }
+
+    /// Size of the content in physical pixels.
+    fn wanted_size(&self, screen: Screen) -> (i32, i32) {
+        (
+            placement::physical(self.flyout.get_content_width(), screen.scale),
+            placement::physical(self.flyout.get_content_height(), screen.scale),
+        )
+    }
+
+    /// Sizes the flyout to its content and keeps it in its corner.
+    fn place(&self) {
+        let Some(screen) = self.screen else {
+            return;
+        };
+        let margin = placement::physical(MARGIN, screen.scale);
+        let (left, top) =
+            placement::flyout_origin(screen.work_area, self.wanted_size(screen), margin);
+
+        // Position first: moving to a monitor with another scale factor
+        // changes what the logical size means in pixels.
+        let window = self.flyout.window();
+        window.set_position(slint::PhysicalPosition::new(left, top));
+        window.set_size(slint::LogicalSize::new(
+            self.flyout.get_content_width(),
+            self.flyout.get_content_height(),
+        ));
+    }
+
+    /// Handle of the flyout's window, once Slint has created it.
+    fn window_handle(&self) -> Option<isize> {
+        self.flyout
+            .window()
+            .with_winit_window(|window| {
+                match window.window_handle().map(|handle| handle.as_raw()) {
+                    Ok(RawWindowHandle::Win32(handle)) => Some(handle.hwnd.get()),
+                    _ => None,
+                }
+            })
+            .flatten()
+    }
+
+    fn set_cloaked(&self, cloaked: bool) {
+        if let Some(handle) = self.window_handle()
+            && !window::set_cloaked(handle, cloaked)
+        {
+            log::debug!("the window manager refused to change the cloak");
+        }
+    }
+
+    /// Gives the flyout the keyboard focus. Without it Windows would not tell
+    /// the flyout when the user clicks somewhere else.
+    fn take_foreground(&self) {
+        match self.window_handle() {
+            Some(handle) if window::bring_to_foreground(handle) => {}
+            Some(_) => log::debug!("Windows refused to give the flyout the foreground"),
+            None => log::warn!("the flyout has no window"),
+        }
+    }
+
+    fn set_notice(&mut self, text: &str, problem: bool) {
+        self.flyout.set_notice(text.into());
+        self.flyout.set_notice_is_problem(problem);
+        // A problem stays on display until it is fixed.
+        self.notice_stays = problem;
+    }
+
+    /// Shows a notice to the user right now.
+    fn announce(&mut self, text: &str, problem: bool) {
+        self.set_notice(text, problem);
+        // An open flyout adjusts itself after its next frame.
+        self.show_flyout();
+    }
+
+    /// Registers the hotkeys of a configuration and returns the ones Windows
+    /// refused, usually because another program holds them.
+    fn register_hotkeys(&mut self, config: &Config) -> Vec<String> {
+        self.hotkeys.unregister_all();
+        self.bindings.clear();
+        let mut refused = Vec::new();
+        for (hotkey, action) in config.bindings().unwrap_or_default() {
+            // Holding a key for "a bit more" keeps stepping; everything else
+            // happens once per press.
+            let repeat = matches!(
+                action,
+                Action::Level {
+                    amount: Amount::Relative(_),
+                    ..
+                }
+            );
+            let id = self.bindings.len() as u32;
+            match self.hotkeys.register(id, hotkey, repeat) {
+                Ok(()) => self.bindings.push(action),
+                Err(error) => {
+                    log::warn!("hotkey {hotkey} is not available: {error}");
+                    refused.push(hotkey.to_string());
+                }
+            }
+        }
+        refused
+    }
+
+    fn reload_config(&mut self) {
+        match settings::load_config(&self.config_path) {
+            Ok(config) => {
+                let refused = self.register_hotkeys(&config);
+                self.flyout.set_wheel_step(wheel_step(&config));
+                self.worker.send(Command::Configure(config));
+                self.request_refresh(true, false);
+                if refused.is_empty() {
+                    self.announce("Конфигурация применена", false);
+                } else {
+                    let text = format!(
+                        "Конфигурация применена, но эти сочетания заняты другой программой: {}",
+                        refused.join(", ")
+                    );
+                    self.announce(&text, true);
+                }
+                log::info!("configuration reloaded");
+            }
+            Err(error) => {
+                log::warn!("{error}");
+                self.announce(&format!("Конфигурация не применена: {error}"), true);
+            }
+        }
+    }
+
+    fn toggle_autostart(&mut self) {
+        let result = if autostart::is_enabled() {
+            autostart::disable()
+        } else {
+            std::env::current_exe().and_then(|executable| autostart::enable(&executable))
+        };
+        if let Err(error) = result {
+            log::warn!("cannot change autostart: {error}");
+        }
+        // The menu shows what is in the registry, whatever just happened.
+        self.tray.set_autostart(autostart::is_enabled());
+    }
+}

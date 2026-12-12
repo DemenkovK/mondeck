@@ -1,0 +1,508 @@
+// The mondeck interface: a flyout next to the notification area and the
+// notification icon with its menu.
+//
+// The flyout is a controlled view. It never keeps values of its own: every
+// change is reported through a callback, and the Rust side answers by
+// updating `monitors`. That keeps one source of truth and lets a refresh
+// from the monitor replace everything at once.
+
+export struct ControlData {
+    label: string,
+    options: [string],
+    // Index into `options`, or -1 when unknown.
+    current: int,
+}
+
+export struct MonitorData {
+    name: string,
+    online: bool,
+    has-brightness: bool,
+    brightness: int,
+    brightness-max: int,
+    has-volume: bool,
+    volume: int,
+    volume-max: int,
+    has-mute: bool,
+    muted: bool,
+    inputs: [string],
+    // Index into `inputs`, or -1 when unknown.
+    current-input: int,
+    controls: [ControlData],
+}
+
+// Colours of the Windows 11 flyouts in both colour modes.
+export global Theme {
+    in property <bool> dark: true;
+    out property <color> surface: dark ? #202020 : #f3f3f3;
+    out property <color> card: dark ? #2c2c2c : #fbfbfb;
+    out property <color> stroke: dark ? #3d3d3d : #e0e0e0;
+    out property <color> text: dark ? #ffffff : #1a1a1a;
+    out property <color> text-dim: dark ? #c4c4c4 : #5d5d5d;
+    out property <color> accent: dark ? #4cc2ff : #0067c0;
+    out property <color> on-accent: dark ? #000000 : #ffffff;
+    out property <color> control: dark ? #383838 : #ffffff;
+    out property <color> control-hover: dark ? #424242 : #f5f5f5;
+    out property <color> control-pressed: dark ? #323232 : #ebebeb;
+    out property <color> track: dark ? #8f8f8f : #8a8a8a;
+    out property <color> thumb: dark ? #454545 : #ffffff;
+    out property <color> caution: dark ? #433519 : #fff4ce;
+    out property <color> caution-stroke: dark ? #6b5521 : #e9d48a;
+}
+
+// Outline icon drawn on a 24 x 24 grid.
+component Glyph inherits Path {
+    in property <color> tint: Theme.text;
+    width: 18px;
+    height: 18px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: root.tint;
+    stroke-width: 1.5px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+}
+
+component BrightnessGlyph inherits Glyph {
+    commands: "M 8.2 12 A 3.8 3.8 0 1 0 15.8 12 A 3.8 3.8 0 1 0 8.2 12 Z M 12 2.5 L 12 4.7 M 12 19.3 L 12 21.5 M 2.5 12 L 4.7 12 M 19.3 12 L 21.5 12 M 5.3 5.3 L 6.8 6.8 M 17.2 17.2 L 18.7 18.7 M 5.3 18.7 L 6.8 17.2 M 17.2 6.8 L 18.7 5.3";
+}
+
+component VolumeGlyph inherits Glyph {
+    commands: "M 3.5 9.5 L 6.8 9.5 L 11.5 5.8 L 11.5 18.2 L 6.8 14.5 L 3.5 14.5 Z M 14.8 9.2 A 4 4 0 0 1 14.8 14.8 M 17.4 6.6 A 7.6 7.6 0 0 1 17.4 17.4";
+}
+
+component MutedGlyph inherits Glyph {
+    commands: "M 3.5 9.5 L 6.8 9.5 L 11.5 5.8 L 11.5 18.2 L 6.8 14.5 L 3.5 14.5 Z M 15.5 9.5 L 20.5 14.5 M 20.5 9.5 L 15.5 14.5";
+}
+
+// A slider that shows `value` and asks for changes through `moved`. While
+// the pointer is down it follows the pointer, so it stays smooth even if the
+// owner is slow to update `value`.
+component DeckSlider inherits Rectangle {
+    in property <int> value;
+    in property <int> maximum: 100;
+    in property <int> wheel-step: 2;
+    callback moved(value: int);
+
+    private property <int> drag-value;
+    private property <length> wheel-travel;
+    private property <int> shown: touch.pressed ? root.drag-value : root.value;
+    private property <length> thumb-size: 18px;
+    private property <length> run: root.width - root.thumb-size;
+    private property <float> ratio: root.maximum > 0 ? clamp(root.shown / root.maximum, 0, 1) : 0;
+
+    height: 28px;
+    min-width: 80px;
+    horizontal-stretch: 1;
+
+    function follow(x: length) {
+        root.drag-value = clamp(round((x - root.thumb-size / 2) / root.run * root.maximum), 0, root.maximum);
+        root.moved(root.drag-value);
+    }
+
+    function nudge(direction: int) {
+        root.moved(clamp(root.value + direction * root.wheel-step, 0, root.maximum));
+    }
+
+    // Track, with the part left of the thumb filled.
+    Rectangle {
+        x: root.thumb-size / 2;
+        y: (parent.height - self.height) / 2;
+        width: root.run;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.track;
+    }
+
+    Rectangle {
+        x: root.thumb-size / 2;
+        y: (parent.height - self.height) / 2;
+        width: root.run * root.ratio;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.accent;
+    }
+
+    // Thumb: a disc with an accent dot that grows under the pointer.
+    Rectangle {
+        x: root.run * root.ratio;
+        y: (parent.height - self.height) / 2;
+        width: root.thumb-size;
+        height: root.thumb-size;
+        border-radius: root.thumb-size / 2;
+        background: Theme.thumb;
+        border-width: 1px;
+        border-color: Theme.stroke;
+
+        Rectangle {
+            width: touch.pressed ? 8px : touch.has-hover ? 12px : 10px;
+            height: self.width;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: self.width / 2;
+            background: Theme.accent;
+            animate width { duration: 90ms; }
+        }
+    }
+
+    touch := TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                root.follow(self.mouse-x);
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.follow(self.mouse-x);
+            }
+        }
+        scroll-event(event) => {
+            // A wheel notch arrives as one large step, a touchpad gesture as
+            // many small ones: act once per 20px of travel either way.
+            root.wheel-travel += event.delta-y;
+            if (root.wheel-travel >= 20px) {
+                root.wheel-travel = 0px;
+                root.nudge(1);
+            } else if (root.wheel-travel <= -20px) {
+                root.wheel-travel = 0px;
+                root.nudge(-1);
+            }
+            return accept;
+        }
+    }
+}
+
+// Icon, slider and number in one row.
+component LevelRow inherits HorizontalLayout {
+    in property <int> value;
+    in property <int> maximum: 100;
+    in property <int> wheel-step;
+    // Whether clicking the icon does something.
+    in property <bool> icon-active;
+    callback moved(value: int);
+    callback icon-clicked();
+
+    spacing: 8px;
+
+    Rectangle {
+        width: 28px;
+        height: 28px;
+        border-radius: 4px;
+        background: !root.icon-active ? transparent : icon-touch.pressed ? Theme.control-pressed : icon-touch.has-hover ? Theme.control-hover : transparent;
+
+        @children
+
+        icon-touch := TouchArea {
+            enabled: root.icon-active;
+            clicked => {
+                root.icon-clicked();
+            }
+        }
+    }
+
+    DeckSlider {
+        value: root.value;
+        maximum: root.maximum;
+        wheel-step: root.wheel-step;
+        moved(value) => {
+            root.moved(value);
+        }
+    }
+
+    Text {
+        width: 28px;
+        text: "\{root.value}";
+        color: Theme.text;
+        font-size: 13px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+}
+
+// One of a row of mutually exclusive choices.
+component Segment inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    callback clicked();
+
+    height: 30px;
+    // Equal shares of the row, whatever the labels say.
+    min-width: 36px;
+    preferred-width: 0px;
+    horizontal-stretch: 1;
+    border-radius: 4px;
+    border-width: root.active ? 0px : 1px;
+    border-color: Theme.stroke;
+    background: root.active ? Theme.accent : touch.pressed ? Theme.control-pressed : touch.has-hover ? Theme.control-hover : Theme.control;
+
+    Text {
+        width: parent.width - 8px;
+        text: root.text;
+        color: root.active ? Theme.on-accent : Theme.text;
+        font-size: 12px;
+        font-weight: root.active ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component MonitorCard inherits Rectangle {
+    in property <MonitorData> data;
+    in property <int> wheel-step;
+    callback brightness-moved(value: int);
+    callback volume-moved(value: int);
+    callback mute-toggled();
+    callback input-selected(index: int);
+    callback control-selected(control: int, option: int);
+
+    background: Theme.card;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.stroke;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            Text {
+                horizontal-stretch: 1;
+                text: root.data.name;
+                color: Theme.text;
+                font-size: 14px;
+                font-weight: 600;
+                overflow: elide;
+            }
+
+            if !root.data.online: Text {
+                horizontal-stretch: 0;
+                text: "нет связи";
+                color: Theme.text-dim;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+        }
+
+        if root.data.has-brightness: LevelRow {
+            value: root.data.brightness;
+            maximum: root.data.brightness-max;
+            wheel-step: root.wheel-step;
+            moved(value) => {
+                root.brightness-moved(value);
+            }
+
+            BrightnessGlyph { }
+        }
+
+        if root.data.has-volume: LevelRow {
+            value: root.data.volume;
+            maximum: root.data.volume-max;
+            wheel-step: root.wheel-step;
+            icon-active: root.data.has-mute;
+            moved(value) => {
+                root.volume-moved(value);
+            }
+            icon-clicked => {
+                root.mute-toggled();
+            }
+
+            if root.data.muted: MutedGlyph {
+                tint: Theme.text-dim;
+            }
+            if !root.data.muted: VolumeGlyph { }
+        }
+
+        if root.data.inputs.length > 0: HorizontalLayout {
+            spacing: 6px;
+
+            for label[index] in root.data.inputs: Segment {
+                text: label;
+                active: index == root.data.current-input;
+                clicked => {
+                    root.input-selected(index);
+                }
+            }
+        }
+
+        for control[control-index] in root.data.controls: HorizontalLayout {
+            spacing: 6px;
+
+            Text {
+                width: 56px;
+                text: control.label;
+                color: Theme.text-dim;
+                font-size: 12px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            for label[option-index] in control.options: Segment {
+                text: label;
+                active: option-index == control.current;
+                clicked => {
+                    root.control-selected(control-index, option-index);
+                }
+            }
+        }
+    }
+}
+
+export component Flyout inherits Window {
+    in property <[MonitorData]> monitors;
+    // Shown when there is no monitor to control.
+    in property <string> status;
+    in property <int> wheel-step: 2;
+    // A message for the user, shown above the monitors when not empty.
+    in property <string> notice;
+    in property <bool> notice-is-problem;
+    // The size the content asks for; the window is sized to it from outside.
+    out property <length> content-width: 360px;
+    out property <length> content-height: content.preferred-height;
+
+    callback set-brightness(monitor: int, value: int);
+    callback set-volume(monitor: int, value: int);
+    callback toggle-mute(monitor: int);
+    callback select-input(monitor: int, input: int);
+    callback select-control(monitor: int, control: int, option: int);
+    // Escape was pressed.
+    callback dismiss();
+
+    title: "mondeck";
+    no-frame: true;
+    always-on-top: true;
+    width: root.content-width;
+    background: Theme.surface;
+    default-font-family: "Segoe UI";
+    forward-focus: keys;
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            return reject;
+        }
+
+        content := VerticalLayout {
+            padding: 10px;
+            spacing: 8px;
+            alignment: start;
+
+            if root.notice != "": Rectangle {
+                background: root.notice-is-problem ? Theme.caution : Theme.card;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: root.notice-is-problem ? Theme.caution-stroke : Theme.stroke;
+
+                VerticalLayout {
+                    padding: 10px;
+
+                    Text {
+                        text: root.notice;
+                        color: Theme.text;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            for monitor[index] in root.monitors: MonitorCard {
+                data: monitor;
+                wheel-step: root.wheel-step;
+                brightness-moved(value) => {
+                    root.set-brightness(index, value);
+                }
+                volume-moved(value) => {
+                    root.set-volume(index, value);
+                }
+                mute-toggled => {
+                    root.toggle-mute(index);
+                }
+                input-selected(input) => {
+                    root.select-input(index, input);
+                }
+                control-selected(control, option) => {
+                    root.select-control(index, control, option);
+                }
+            }
+
+            if root.monitors.length == 0: Text {
+                height: 56px;
+                text: root.status;
+                color: Theme.text-dim;
+                font-size: 13px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+export component Tray inherits SystemTrayIcon {
+    in property <image> image;
+    in property <string> hint: "mondeck";
+    in property <string> about;
+    in-out property <bool> autostart;
+
+    // The icon was clicked with the left button.
+    callback activate();
+    callback toggle-autostart();
+    callback open-config();
+    callback reload-config();
+    callback quit();
+
+    icon: root.image;
+    tooltip: root.hint;
+    clicked => {
+        root.activate();
+    }
+
+    Menu {
+        MenuItem {
+            title: "Запускать вместе с Windows";
+            checkable: true;
+            checked <=> root.autostart;
+            activated => {
+                root.toggle-autostart();
+            }
+        }
+
+        MenuItem {
+            title: "Открыть конфигурацию";
+            activated => {
+                root.open-config();
+            }
+        }
+
+        MenuItem {
+            title: "Перечитать конфигурацию";
+            activated => {
+                root.reload-config();
+            }
+        }
+
+        MenuSeparator { }
+
+        MenuItem {
+            title: root.about;
+            enabled: false;
+        }
+
+        MenuItem {
+            title: "Выход";
+            activated => {
+                root.quit();
+            }
+        }
+    }
+}
