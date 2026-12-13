@@ -9,6 +9,13 @@ It was written for one monitor shared by two computers, a laptop on USB-C and a
 desktop on HDMI. A copy runs on each of them, and either one can hand the
 monitor to the other or take it back.
 
+<p align="center">
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="docs/flyout-dark.png">
+<img src="docs/flyout-light.png" width="360" alt="The mondeck panel with two monitors: sliders for brightness and volume, buttons for the inputs, and the USB and PBP switches of an LG 38WR85QC">
+</picture>
+</p>
+
 [![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev)
 
 ## What it does
@@ -356,6 +363,8 @@ cargo fmt --all
 The tests need no monitor: the engine is tested against the simulated one in
 `mondeck_core::mock`. The `snapshot` test draws the panel without a screen and
 saves the pictures to `target\tmp\flyout-*.png`; CI keeps them with every run.
+The two pictures at the top of this page are `flyout-readme-dark.png` and
+`flyout-readme-light.png` from there, copied to `docs`.
 
 For a detailed log, set the environment variable `MONDECK_DEBUG`; the log is
 `%LOCALAPPDATA%\mondeck\mondeck.log`. A copy that runs as administrator logs

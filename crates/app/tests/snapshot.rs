@@ -1,5 +1,6 @@
 //! Renders the flyout without a screen and saves the pictures under
-//! `target/tmp`, for a look at the interface after changing it.
+//! `target/tmp`, for a look at the interface after changing it. The last two
+//! are the pictures of the README, which are kept in `docs`.
 //!
 //! Slint allows one platform per process, bound to one thread, so everything
 //! lives in a single test.
@@ -124,12 +125,20 @@ fn sample_states() -> Vec<MonitorState> {
                 choice("HDMI 1"),
                 choice("HDMI 2"),
             ],
-            controls: vec![Control {
-                id: "usb".to_owned(),
-                label: "USB".to_owned(),
-                options: vec![choice("USB-C"), choice("USB-B")],
-                toggle: None,
-            }],
+            controls: vec![
+                Control {
+                    id: "usb".to_owned(),
+                    label: "USB".to_owned(),
+                    options: vec![choice("USB-C"), choice("USB-B")],
+                    toggle: None,
+                },
+                Control {
+                    id: "pbp".to_owned(),
+                    label: "PBP".to_owned(),
+                    options: vec![choice("Off"), choice("1:1"), choice("2:1")],
+                    toggle: None,
+                },
+            ],
             own_input: None,
         },
         online: true,
@@ -143,7 +152,7 @@ fn sample_states() -> Vec<MonitorState> {
         }),
         muted: Some(false),
         input: Some(0),
-        controls: vec![Some(1)],
+        controls: vec![Some(1), Some(0)],
     };
     let side = MonitorState {
         key: "side".to_owned(),
@@ -167,6 +176,26 @@ fn sample_states() -> Vec<MonitorState> {
         controls: Vec::new(),
     };
     vec![desk, side]
+}
+
+/// The same monitors as the README shows them: both answering, and the USB
+/// port where the input is.
+fn readme_states() -> Vec<MonitorState> {
+    let mut states = sample_states();
+    states[0].controls = vec![Some(0), Some(0)];
+    let side = &mut states[1];
+    side.online = true;
+    side.brightness = Some(Level {
+        value: 60,
+        max: 100,
+    });
+    side.volume = Some(Level {
+        value: 40,
+        max: 100,
+    });
+    side.muted = Some(false);
+    side.input = Some(0);
+    states
 }
 
 #[test]
@@ -240,4 +269,13 @@ fn flyout_renders_in_every_state() {
         notice.count((0x43, 0x35, 0x19)) > 2_000,
         "caution colour is visible"
     );
+
+    // The pictures of the README, in both palettes.
+    flyout.set_notice("".into());
+    flyout.set_notice_is_problem(false);
+    let rows: Vec<MonitorData> = readme_states().iter().map(model::monitor_data).collect();
+    flyout.set_monitors(Rc::new(VecModel::from(rows)).into());
+    render(&window, &flyout).save("flyout-readme-dark");
+    flyout.global::<Theme>().set_dark(false);
+    render(&window, &flyout).save("flyout-readme-light");
 }
