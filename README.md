@@ -162,7 +162,7 @@ id = "usb"
 name = "USB"
 code = 0x55
 toggle = 3
-options = [{ id = "usbc", name = "USB-C", value = 1 }, { id = "usbb", name = "USB-B", value = 0 }]
+options = [{ id = "usbb", name = "USB-B", value = 0 }, { id = "usbc", name = "USB-C", value = 1 }]
 ```
 
 Fields of an input:

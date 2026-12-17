@@ -592,7 +592,7 @@ mod tests {
                 .iter()
                 .map(|option| (option.id.as_str(), option.value))
                 .collect();
-            assert_eq!(options, [("usbc", 1), ("usbb", 0)]);
+            assert_eq!(options, [("usbb", 0), ("usbc", 1)]);
 
             // Picture by picture is an ordinary control: each option has the
             // value to write, which is also what the code then reads.

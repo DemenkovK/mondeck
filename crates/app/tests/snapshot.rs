@@ -129,7 +129,7 @@ fn sample_states() -> Vec<MonitorState> {
                 Control {
                     id: "usb".to_owned(),
                     label: "USB".to_owned(),
-                    options: vec![choice("USB-C"), choice("USB-B")],
+                    options: vec![choice("USB-B"), choice("USB-C")],
                     toggle: None,
                 },
                 Control {
@@ -178,11 +178,9 @@ fn sample_states() -> Vec<MonitorState> {
     vec![desk, side]
 }
 
-/// The same monitors as the README shows them: both answering, and the USB
-/// port where the input is.
+/// The same monitors as the README shows them: both answering.
 fn readme_states() -> Vec<MonitorState> {
     let mut states = sample_states();
-    states[0].controls = vec![Some(0), Some(0)];
     let side = &mut states[1];
     side.online = true;
     side.brightness = Some(Level {

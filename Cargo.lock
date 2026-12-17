@@ -2487,7 +2487,7 @@ dependencies = [
 
 [[package]]
 name = "mondeck"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "log",
  "mondeck-core",
@@ -2501,7 +2501,7 @@ dependencies = [
 
 [[package]]
 name = "mondeck-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "log",
  "serde",
@@ -2511,11 +2511,11 @@ dependencies = [
 
 [[package]]
 name = "mondeck-icon"
-version = "0.1.3"
+version = "0.1.4"
 
 [[package]]
 name = "mondeck-win"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "log",
  "mondeck-core",
@@ -2526,7 +2526,7 @@ dependencies = [
 
 [[package]]
 name = "mondeckctl"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "clap",

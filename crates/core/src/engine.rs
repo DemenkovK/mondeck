@@ -715,7 +715,7 @@ mod tests {
         let (mut engine, handles) = engine_with(vec![("lg", "GSM77D4", lg_with_usb_switch())]);
         let mut states = engine.refresh();
         assert_eq!(states[0].brightness.map(|level| level.value), Some(35));
-        assert_eq!(states[0].controls[0], Some(0));
+        assert_eq!(states[0].controls[0], Some(1), "USB-C, as read");
 
         for action in ["brightness:80", "mute:on", "control:usb:usbb"] {
             let action = action.parse().expect("valid action");
@@ -729,7 +729,7 @@ mod tests {
         assert!(!states[0].online);
         assert_eq!(states[0].brightness.map(|level| level.value), Some(80));
         assert_eq!(states[0].muted, Some(true));
-        assert_eq!(states[0].controls[0], Some(1), "USB-B, as written");
+        assert_eq!(states[0].controls[0], Some(0), "USB-B, as written");
     }
 
     #[test]
